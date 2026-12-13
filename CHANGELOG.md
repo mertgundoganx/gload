@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Internal
+
+- Removed the trailing third-party note from `LICENSE` so GitHub recognises
+  it as MIT; the notices remain in `THIRD_PARTY_LICENSES.md`, linked from the
+  README.
+
 ## [2.0.0] - 2026-12-13
 
 ### Upgrading from 1.x
