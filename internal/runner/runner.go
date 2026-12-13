@@ -22,11 +22,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/faker"
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/plugin"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/faker"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/plugin"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // dnsCacheTTL is how long a resolved host is reused.

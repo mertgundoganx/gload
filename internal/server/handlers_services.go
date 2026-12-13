@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/prom"
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/prom"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 // sparklinePoints is how many timeline points list views send: enough for the

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // TestArrivalStagesRamp verifies the open model ramps the arrival rate: the

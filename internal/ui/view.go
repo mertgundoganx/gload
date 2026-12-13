@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
 )
 
 func renderView(m model) string {

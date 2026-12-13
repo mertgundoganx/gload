@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"

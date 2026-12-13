@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/prom"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/prom"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // capacityConfigForService builds a runner config that reproduces the service's

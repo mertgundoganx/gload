@@ -6,9 +6,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 type tickMsg time.Time

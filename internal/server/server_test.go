@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 
 	"github.com/coder/websocket"
 )

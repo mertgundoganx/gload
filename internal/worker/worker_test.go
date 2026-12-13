@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 func do(ws *WorkerServer, h http.HandlerFunc, method, body string) (*httptest.ResponseRecorder, map[string]interface{}) {

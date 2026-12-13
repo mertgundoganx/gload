@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"sort"
 
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 func (s *Server) getInsights(w http.ResponseWriter, r *http.Request, id int64) {

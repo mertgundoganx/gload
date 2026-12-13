@@ -12,12 +12,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/auth"
-	"github.com/mertgundoganx/gload/internal/notifier"
-	"github.com/mertgundoganx/gload/internal/plugin"
-	"github.com/mertgundoganx/gload/internal/scheduler"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/notifier"
+	"github.com/mertgundoganx/gload/v2/internal/plugin"
+	"github.com/mertgundoganx/gload/v2/internal/scheduler"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // ---------- Settings ----------

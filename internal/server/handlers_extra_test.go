@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 // seedServiceWithResult inserts a service plus one completed test result directly

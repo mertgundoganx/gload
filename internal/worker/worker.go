@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/auth"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // maxConfigBody caps the size of a test configuration sent by a coordinator.

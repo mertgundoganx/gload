@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/auth"
-	"github.com/mertgundoganx/gload/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
 )
 
 // staticHandler serves the embedded assets with strong ETags. Embedded files

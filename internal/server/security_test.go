@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 const testToken = "test-token-0123456789abcdef"

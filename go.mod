@@ -1,4 +1,4 @@
-module github.com/mertgundoganx/gload
+module github.com/mertgundoganx/gload/v2
 
 go 1.27
 

@@ -99,6 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Dashboard and queue polling no longer overlap requests, and live charts
     redraw at most once per frame (not at all in background tabs).
   - SQLite uses WAL with `synchronous=NORMAL` and a busy timeout.
+- The Go module path is now `github.com/mertgundoganx/gload/v2`, as Go
+  requires for v2 releases: install with
+  `go install github.com/mertgundoganx/gload/v2@latest`.
 - Minimum Go version for building from source is now 1.27.
 - Migrated the terminal UI to Bubble Tea v2 and Lip Gloss v2
   (`charm.land/bubbletea/v2`, `charm.land/lipgloss/v2`); the v1 modules are

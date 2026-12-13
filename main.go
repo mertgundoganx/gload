@@ -14,16 +14,16 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/mertgundoganx/gload/internal/auth"
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/scheduler"
-	"github.com/mertgundoganx/gload/internal/server"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/internal/ui"
-	"github.com/mertgundoganx/gload/internal/worker"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/scheduler"
+	"github.com/mertgundoganx/gload/v2/internal/server"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/ui"
+	"github.com/mertgundoganx/gload/v2/internal/worker"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // Version is the release version. Release builds override it via

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 // RunFunc is called when a scheduled test should execute.
