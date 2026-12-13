@@ -21,7 +21,7 @@ Thank you for your interest in contributing to gload. This document provides gui
 
 ### Prerequisites
 
-- Go 1.26 or later
+- Go 1.27 or later
 - Git
 
 ### Build and Test

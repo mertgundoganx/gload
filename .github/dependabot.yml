@@ -1,0 +1,40 @@
+# Keeps Go modules, GitHub Actions (pinned by SHA) and container images current.
+# PRs target development, matching the project's branch flow; updates are
+# grouped per ecosystem so a routine bump is one PR, not ten.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    target-branch: development
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: development
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    target-branch: development
+    schedule:
+      interval: weekly
+    groups:
+      docker-images:
+        patterns: ["*"]
+
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: development
+    schedule:
+      interval: weekly
+    groups:
+      compose-images:
+        patterns: ["*"]

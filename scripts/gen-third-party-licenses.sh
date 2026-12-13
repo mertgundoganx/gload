@@ -10,15 +10,29 @@ cd "$(dirname "$0")/.."
 MODCACHE="$(go env GOMODCACHE)"
 OUT="THIRD_PARTY_LICENSES.md"
 
-# License classification for modules whose license text isn't plain MIT.
+# Locate a module's license file in the module cache (upper-case letters in
+# module paths are escaped as "!" + lower-case, per the module cache layout).
+licfile() {
+  local mod="$1" ver="$2" esc dir lic
+  esc="$(printf '%s' "$mod" | perl -pe 's/([A-Z])/!\l$1/g')"
+  dir="$MODCACHE/${esc}@${ver}"
+  lic="$(ls "$dir" 2>/dev/null | grep -iE '^(LICENSE|COPYING|LICENCE)(\.md|\.txt)?$' | head -1 || true)"
+  [ -n "$lic" ] && [ -f "$dir/$lic" ] && echo "$dir/$lic"
+  return 0
+}
+
+# Classify a license from its text, so a new dependency is never mislabelled.
 lictype() {
-  case "$1" in
-    github.com/google/uuid|github.com/remyoudompheng/bigfft|golang.org/x/sys|\
-modernc.org/sqlite|modernc.org/libc|modernc.org/mathutil|modernc.org/memory)
-      echo "BSD-3-Clause" ;;
-    nhooyr.io/websocket) echo "ISC" ;;
-    *) echo "MIT" ;;
-  esac
+  local f
+  f="$(licfile "$1" "$2")"
+  if [ -z "$f" ]; then echo "Unknown"; return; fi
+  if grep -q "Apache License" "$f"; then echo "Apache-2.0"
+  elif grep -q "Permission is hereby granted" "$f"; then echo "MIT"
+  elif grep -qE "Permission to use, copy, modify, and(/or)? distribute" "$f"; then echo "ISC"
+  elif grep -q "Redistribution and use" "$f"; then
+    if grep -qiE "Neither the name|names of its contributors|name of the copyright holder" "$f"; then echo "BSD-3-Clause"; else echo "BSD-2-Clause"; fi
+  else echo "Unknown"
+  fi
 }
 
 # Modules actually compiled into the binary (excludes the main module).
@@ -47,23 +61,21 @@ done < <(
   echo "|---|---|---|"
   for entry in "${MODS[@]}"; do
     mod="${entry%% *}"; ver="${entry##* }"
-    echo "| \`$mod\` | $ver | $(lictype "$mod") |"
+    echo "| \`$mod\` | $ver | $(lictype "$mod" "$ver") |"
   done
   echo ""
   echo "---"
   echo ""
   for entry in "${MODS[@]}"; do
     mod="${entry%% *}"; ver="${entry##* }"
-    esc="$(echo "$mod" | sed 's/\([A-Z]\)/!\L\1/g')"
-    dir="$MODCACHE/${esc}@${ver}"
-    lic="$(ls "$dir" 2>/dev/null | grep -iE '^(LICENSE|COPYING|LICENCE)(\.md|\.txt)?$' | head -1 || true)"
+    lic="$(licfile "$mod" "$ver")"
     echo "## $mod"
     echo ""
-    echo "Version: $ver — License: $(lictype "$mod")"
+    echo "Version: $ver — License: $(lictype "$mod" "$ver")"
     echo ""
-    if [ -n "$lic" ] && [ -f "$dir/$lic" ]; then
+    if [ -n "$lic" ]; then
       echo '```'
-      cat "$dir/$lic"
+      cat "$lic"
       echo '```'
     else
       echo "> License file not found in module cache; run \`go mod download $mod\`."

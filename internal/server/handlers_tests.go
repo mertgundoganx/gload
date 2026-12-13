@@ -1,8 +1,8 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/prom"
-	"github.com/mertgundoganx/gload/internal/runner"
 	"github.com/mertgundoganx/gload/pkg/config"
 
 	"github.com/coder/websocket"
@@ -27,162 +25,41 @@ func (s *Server) runService(w http.ResponseWriter, _ *http.Request, id int64) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-
-	s.mu.Lock()
-	if _, running := s.runs[id]; running {
-		s.mu.Unlock()
-		http.Error(w, "test already running", http.StatusConflict)
+	cfg, assertions, err := serviceConfig(svc)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	dur, err := time.ParseDuration(svc.Duration)
-	if err != nil {
-		s.mu.Unlock()
-		http.Error(w, "invalid duration: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	timeout, err := time.ParseDuration(svc.Timeout)
-	if err != nil {
-		timeout = 30 * time.Second
-	}
-
-	cfg := &config.Config{
-		URL:                  svc.URL,
-		Method:               strings.ToUpper(svc.Method),
-		Body:                 svc.Body,
-		Headers:              svc.Headers,
-		Concurrency:          svc.Concurrency,
-		Duration:             dur,
-		Timeout:              timeout,
-		NoUI:                 true,
-		CookieJar:            svc.CookieJar == 1,
-		HTTP2:                svc.HTTP2 != 0,
-		DisableKeepAlive:     svc.DisableKeepAlive != 0,
-		MaxIdleConns:         svc.MaxIdleConns,
-		DNSCacheEnabled:      svc.DNSCache != 0,
-		WarmupDuration:       time.Duration(svc.WarmupSeconds) * time.Second,
-		ThinkTime:            time.Duration(svc.ThinkTimeMs) * time.Millisecond,
-		ThinkTimeMax:         time.Duration(svc.ThinkTimeMaxMs) * time.Millisecond,
-		ArrivalRate:          svc.ArrivalRate,
-		WarmupConns:          svc.WarmupConns,
-		AdaptiveConcurrency:  svc.AdaptiveConcurrency != 0,
-		AdaptiveTargetMs:     svc.AdaptiveTargetMs,
-		RequestsPerIteration: svc.RequestsPerIteration,
-	}
-	if cfg.RequestsPerIteration <= 0 {
-		cfg.RequestsPerIteration = 1
-	}
-
-	// Parse scenario steps if present.
-	if svc.Steps != "" && svc.Steps != "[]" {
-		var steps []config.Step
-		if err := json.Unmarshal([]byte(svc.Steps), &steps); err == nil && len(steps) > 0 {
-			cfg.Steps = steps
-		}
-	}
-
-	// Parse dynamic data source if present.
-	if svc.DataSource != "" && svc.DataSource != "[]" {
-		var ds []map[string]string
-		if err := json.Unmarshal([]byte(svc.DataSource), &ds); err == nil && len(ds) > 0 {
-			cfg.DataSource = ds
-		}
-	}
-
-	// Parse validations if present.
-	if svc.Validations != "" && svc.Validations != "[]" {
-		var vals []config.Validation
-		if err := json.Unmarshal([]byte(svc.Validations), &vals); err == nil && len(vals) > 0 {
-			cfg.Validations = vals
-		}
-	}
-
-	// Parse multipart form fields if present.
-	cfg.ContentType = svc.ContentType
-	if svc.FormFields != "" && svc.FormFields != "[]" {
-		var ff []config.FormField
-		if err := json.Unmarshal([]byte(svc.FormFields), &ff); err == nil && len(ff) > 0 {
-			cfg.FormFields = ff
-		}
-	}
-
-	// Parse protocol config if present.
-	cfg.Protocol = svc.Protocol
-	if svc.ProtocolConfig != "" && svc.ProtocolConfig != "{}" {
-		var pc map[string]string
-		if err := json.Unmarshal([]byte(svc.ProtocolConfig), &pc); err == nil {
-			cfg.ProtocolConfig = pc
-		}
-	}
-
-	// Parse assertions.
-	var assertions []config.Assertion
-	if svc.Assertions != "" && svc.Assertions != "[]" {
-		_ = json.Unmarshal([]byte(svc.Assertions), &assertions)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	r := runner.New(cfg)
-	s.runs[id] = &runState{runner: r, cancel: cancel, duration: dur}
-	prom.Global.SetRunning(len(s.runs))
-	s.mu.Unlock()
-
-	svcName := svc.Name
-	svcURL := svc.URL
-
-	go func() {
-		r.Run(ctx)
-		r.Close()
-		snap := r.Metrics.Snapshot()
-
-		// Save result to storage.
-		tr := snapshotToTestResult(snap)
-
-		// Evaluate assertions.
-		if len(assertions) > 0 {
-			tr.Status, tr.AssertionResults = evaluateAssertions(snap, assertions)
-		}
-
-		// Attach run config.
-		runCfg := RunConfigData{
+	_, err = s.launchRun(runSpec{
+		id: id, svc: svc, cfg: cfg, assertions: assertions, duration: cfg.Duration,
+		runCfg: RunConfigData{
 			Type:        "manual",
 			Concurrency: cfg.Concurrency,
 			Duration:    svc.Duration,
 			RPS:         cfg.RPS,
 			ArrivalRate: cfg.ArrivalRate,
 			ThinkTimeMs: svc.ThinkTimeMs,
-		}
-		runCfgJSON, _ := json.Marshal(runCfg)
-		tr.RunConfig = string(runCfgJSON)
-
-		if saveErr := s.store.SaveTestResult(id, &tr); saveErr != nil {
-			logger.Error("failed to save test result", logger.Fields("service_id", id, "error", saveErr.Error()))
-		}
-
-		// Update Prometheus metrics.
-		errRate := 0.0
-		if tr.TotalReqs > 0 {
-			errRate = float64(tr.Errors) / float64(tr.TotalReqs) * 100
-		}
-		prom.Global.RecordTestComplete(tr.Status != "fail", tr.TotalReqs, tr.Errors, tr.RPS, tr.AvgLatencyMs, tr.P95LatencyMs, errRate)
-
-		// Send notifications.
-		go s.sendNotification(svcName, svcURL, &tr)
-
-		// Broadcast test completion.
-		go s.broadcast.send("test_completed", map[string]interface{}{
-			"service_id": id, "service_name": svcName, "status": tr.Status,
-			"rps": tr.RPS, "avg_latency_ms": tr.AvgLatencyMs,
-		})
-
-		s.mu.Lock()
-		delete(s.runs, id)
-		prom.Global.SetRunning(len(s.runs))
-		s.mu.Unlock()
-	}()
-
-	go s.broadcast.send("test_started", map[string]interface{}{"service_id": id, "service_name": svcName})
+		},
+	})
+	if err != nil {
+		runError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started"})
+}
+
+// runError maps a launchRun failure to an HTTP response.
+func runError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errAlreadyRunning):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, errShuttingDown):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, errServiceGone):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
 }
 
 func (s *Server) stopService(w http.ResponseWriter, _ *http.Request, id int64) {
@@ -197,6 +74,9 @@ func (s *Server) stopService(w http.ResponseWriter, _ *http.Request, id int64) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped"})
 }
 
+// liveTickInterval is how often live metrics are pushed to a watching client.
+const liveTickInterval = 250 * time.Millisecond
+
 func (s *Server) streamService(w http.ResponseWriter, r *http.Request, id int64) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -207,9 +87,11 @@ func (s *Server) streamService(w http.ResponseWriter, r *http.Request, id int64)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	// Each tick merges the metric shards on the load-generating host, so keep
+	// it modest: 4 Hz is smooth in the UI and the timeline itself is sampled
+	// every 500ms. (The UI is same-origin; no CORS header is sent.)
+	ticker := time.NewTicker(liveTickInterval)
 	defer ticker.Stop()
 
 	for {
@@ -252,7 +134,7 @@ func (s *Server) wsService(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(liveTickInterval)
 	defer ticker.Stop()
 
 	ctx := conn.CloseRead(r.Context())
@@ -341,146 +223,34 @@ func (s *Server) runProfile(w http.ResponseWriter, r *http.Request, id int64) {
 
 	profile := profiles[idx]
 
-	s.mu.Lock()
-	if _, running := s.runs[id]; running {
-		s.mu.Unlock()
-		http.Error(w, "test already running", http.StatusConflict)
-		return
-	}
-
 	dur, err := time.ParseDuration(profile.Duration)
 	if err != nil {
-		s.mu.Unlock()
 		http.Error(w, "invalid profile duration: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	timeout, err := time.ParseDuration(svc.Timeout)
+	cfg, assertions, err := serviceConfig(svc)
 	if err != nil {
-		timeout = 30 * time.Second
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
+	cfg.Concurrency = profile.Concurrency
+	cfg.Duration = dur
+	cfg.RPS = profile.RPS
 
-	cfg := &config.Config{
-		URL:                  svc.URL,
-		Method:               strings.ToUpper(svc.Method),
-		Body:                 svc.Body,
-		Headers:              svc.Headers,
-		Concurrency:          profile.Concurrency,
-		Duration:             dur,
-		Timeout:              timeout,
-		RPS:                  profile.RPS,
-		NoUI:                 true,
-		CookieJar:            svc.CookieJar == 1,
-		HTTP2:                svc.HTTP2 != 0,
-		DisableKeepAlive:     svc.DisableKeepAlive != 0,
-		MaxIdleConns:         svc.MaxIdleConns,
-		DNSCacheEnabled:      svc.DNSCache != 0,
-		WarmupDuration:       time.Duration(svc.WarmupSeconds) * time.Second,
-		ThinkTime:            time.Duration(svc.ThinkTimeMs) * time.Millisecond,
-		ThinkTimeMax:         time.Duration(svc.ThinkTimeMaxMs) * time.Millisecond,
-		ArrivalRate:          svc.ArrivalRate,
-		WarmupConns:          svc.WarmupConns,
-		AdaptiveConcurrency:  svc.AdaptiveConcurrency != 0,
-		AdaptiveTargetMs:     svc.AdaptiveTargetMs,
-		RequestsPerIteration: svc.RequestsPerIteration,
-	}
-	if cfg.RequestsPerIteration <= 0 {
-		cfg.RequestsPerIteration = 1
-	}
-
-	// Parse scenario steps if present.
-	if svc.Steps != "" && svc.Steps != "[]" {
-		var steps []config.Step
-		if err := json.Unmarshal([]byte(svc.Steps), &steps); err == nil && len(steps) > 0 {
-			cfg.Steps = steps
-		}
-	}
-
-	// Parse dynamic data source if present.
-	if svc.DataSource != "" && svc.DataSource != "[]" {
-		var ds []map[string]string
-		if err := json.Unmarshal([]byte(svc.DataSource), &ds); err == nil && len(ds) > 0 {
-			cfg.DataSource = ds
-		}
-	}
-
-	// Parse validations if present.
-	if svc.Validations != "" && svc.Validations != "[]" {
-		var vals []config.Validation
-		if err := json.Unmarshal([]byte(svc.Validations), &vals); err == nil && len(vals) > 0 {
-			cfg.Validations = vals
-		}
-	}
-
-	// Parse multipart form fields if present.
-	cfg.ContentType = svc.ContentType
-	if svc.FormFields != "" && svc.FormFields != "[]" {
-		var ff []config.FormField
-		if err := json.Unmarshal([]byte(svc.FormFields), &ff); err == nil && len(ff) > 0 {
-			cfg.FormFields = ff
-		}
-	}
-
-	// Parse assertions.
-	var assertions []config.Assertion
-	if svc.Assertions != "" && svc.Assertions != "[]" {
-		_ = json.Unmarshal([]byte(svc.Assertions), &assertions)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	rn := runner.New(cfg)
-	s.runs[id] = &runState{runner: rn, cancel: cancel, duration: dur}
-	prom.Global.SetRunning(len(s.runs))
-	s.mu.Unlock()
-
-	go func() {
-		rn.Run(ctx)
-		snap := rn.Metrics.Snapshot()
-
-		tr := snapshotToTestResult(snap)
-
-		// Evaluate assertions.
-		if len(assertions) > 0 {
-			tr.Status, tr.AssertionResults = evaluateAssertions(snap, assertions)
-		}
-
-		// Attach run config.
-		runCfg := RunConfigData{
+	_, err = s.launchRun(runSpec{
+		id: id, svc: svc, cfg: cfg, assertions: assertions, duration: dur,
+		runCfg: RunConfigData{
 			Type:        "profile",
 			ProfileName: profile.Name,
 			Concurrency: profile.Concurrency,
 			Duration:    profile.Duration,
 			RPS:         profile.RPS,
-		}
-		runCfgJSON, _ := json.Marshal(runCfg)
-		tr.RunConfig = string(runCfgJSON)
-
-		if saveErr := s.store.SaveTestResult(id, &tr); saveErr != nil {
-			logger.Error("failed to save test result", logger.Fields("service_id", id, "profile", profile.Name, "error", saveErr.Error()))
-		}
-
-		// Update Prometheus metrics.
-		errRate := 0.0
-		if tr.TotalReqs > 0 {
-			errRate = float64(tr.Errors) / float64(tr.TotalReqs) * 100
-		}
-		prom.Global.RecordTestComplete(tr.Status != "fail", tr.TotalReqs, tr.Errors, tr.RPS, tr.AvgLatencyMs, tr.P95LatencyMs, errRate)
-
-		// Send notifications.
-		go s.sendNotification(svc.Name, svc.URL, &tr)
-
-		// Broadcast test completion.
-		go s.broadcast.send("test_completed", map[string]interface{}{
-			"service_id": id, "service_name": svc.Name, "status": tr.Status,
-			"rps": tr.RPS, "avg_latency_ms": tr.AvgLatencyMs,
-		})
-
-		s.mu.Lock()
-		delete(s.runs, id)
-		prom.Global.SetRunning(len(s.runs))
-		s.mu.Unlock()
-	}()
-
-	go s.broadcast.send("test_started", map[string]interface{}{"service_id": id, "service_name": svc.Name})
+		},
+	})
+	if err != nil {
+		runError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started", "profile": profile.Name})
 }
 
@@ -620,148 +390,35 @@ func (s *Server) runPattern(w http.ResponseWriter, r *http.Request, id int64) {
 		totalDuration += dur
 	}
 
-	s.mu.Lock()
-	if _, running := s.runs[id]; running {
-		s.mu.Unlock()
-		http.Error(w, "test already running", http.StatusConflict)
+	cfg, assertions, err := serviceConfig(svc)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	timeout, err := time.ParseDuration(svc.Timeout)
-	if err != nil {
-		timeout = 30 * time.Second
-	}
-
-	cfg := &config.Config{
-		URL:                  svc.URL,
-		Method:               strings.ToUpper(svc.Method),
-		Body:                 svc.Body,
-		Headers:              svc.Headers,
-		Concurrency:          0, // stages control concurrency
-		Duration:             totalDuration,
-		Timeout:              timeout,
-		Stages:               configStages,
-		OpenModel:            body.OpenModel,
-		NoUI:                 true,
-		CookieJar:            svc.CookieJar == 1,
-		HTTP2:                svc.HTTP2 != 0,
-		DisableKeepAlive:     svc.DisableKeepAlive != 0,
-		MaxIdleConns:         svc.MaxIdleConns,
-		DNSCacheEnabled:      svc.DNSCache != 0,
-		WarmupDuration:       time.Duration(svc.WarmupSeconds) * time.Second,
-		ThinkTime:            time.Duration(svc.ThinkTimeMs) * time.Millisecond,
-		ThinkTimeMax:         time.Duration(svc.ThinkTimeMaxMs) * time.Millisecond,
-		ArrivalRate:          svc.ArrivalRate,
-		WarmupConns:          svc.WarmupConns,
-		AdaptiveConcurrency:  svc.AdaptiveConcurrency != 0,
-		AdaptiveTargetMs:     svc.AdaptiveTargetMs,
-		RequestsPerIteration: svc.RequestsPerIteration,
-	}
-	if cfg.RequestsPerIteration <= 0 {
-		cfg.RequestsPerIteration = 1
-	}
-
-	// Parse scenario steps if present.
-	if svc.Steps != "" && svc.Steps != "[]" {
-		var steps []config.Step
-		if err := json.Unmarshal([]byte(svc.Steps), &steps); err == nil && len(steps) > 0 {
-			cfg.Steps = steps
-		}
-	}
-
-	// Parse dynamic data source if present.
-	if svc.DataSource != "" && svc.DataSource != "[]" {
-		var ds []map[string]string
-		if err := json.Unmarshal([]byte(svc.DataSource), &ds); err == nil && len(ds) > 0 {
-			cfg.DataSource = ds
-		}
-	}
-
-	// Parse validations if present.
-	if svc.Validations != "" && svc.Validations != "[]" {
-		var vals []config.Validation
-		if err := json.Unmarshal([]byte(svc.Validations), &vals); err == nil && len(vals) > 0 {
-			cfg.Validations = vals
-		}
-	}
-
-	// Parse multipart form fields if present.
-	cfg.ContentType = svc.ContentType
-	if svc.FormFields != "" && svc.FormFields != "[]" {
-		var ff []config.FormField
-		if err := json.Unmarshal([]byte(svc.FormFields), &ff); err == nil && len(ff) > 0 {
-			cfg.FormFields = ff
-		}
-	}
-
-	// Parse assertions.
-	var assertions []config.Assertion
-	if svc.Assertions != "" && svc.Assertions != "[]" {
-		_ = json.Unmarshal([]byte(svc.Assertions), &assertions)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	rn := runner.New(cfg)
-	s.runs[id] = &runState{runner: rn, cancel: cancel, duration: totalDuration}
-	prom.Global.SetRunning(len(s.runs))
-	s.mu.Unlock()
+	cfg.Concurrency = 0 // stages control concurrency
+	cfg.Duration = totalDuration
+	cfg.Stages = configStages
+	cfg.OpenModel = body.OpenModel
 
 	patternLabel := body.PatternName
 	if patternLabel == "" {
 		patternLabel = "custom"
 	}
-
-	go func() {
-		rn.Run(ctx)
-		snap := rn.Metrics.Snapshot()
-
-		tr := snapshotToTestResult(snap)
-
-		// Evaluate assertions.
-		if len(assertions) > 0 {
-			tr.Status, tr.AssertionResults = evaluateAssertions(snap, assertions)
-		}
-
-		// Attach run config.
-		stagesJSON, _ := json.Marshal(stages)
-		runCfg := RunConfigData{
+	stagesJSON, _ := json.Marshal(stages)
+	_, err = s.launchRun(runSpec{
+		id: id, svc: svc, cfg: cfg, assertions: assertions, duration: totalDuration,
+		runCfg: RunConfigData{
 			Type:        "pattern",
 			PatternName: patternLabel,
-			Concurrency: 0,
 			Duration:    totalDuration.String(),
 			Stages:      string(stagesJSON),
 			OpenModel:   body.OpenModel,
-		}
-		runCfgJSON, _ := json.Marshal(runCfg)
-		tr.RunConfig = string(runCfgJSON)
-
-		if saveErr := s.store.SaveTestResult(id, &tr); saveErr != nil {
-			logger.Error("failed to save test result", logger.Fields("service_id", id, "pattern", patternLabel, "error", saveErr.Error()))
-		}
-
-		// Update Prometheus metrics.
-		errRate := 0.0
-		if tr.TotalReqs > 0 {
-			errRate = float64(tr.Errors) / float64(tr.TotalReqs) * 100
-		}
-		prom.Global.RecordTestComplete(tr.Status != "fail", tr.TotalReqs, tr.Errors, tr.RPS, tr.AvgLatencyMs, tr.P95LatencyMs, errRate)
-
-		// Send notifications.
-		go s.sendNotification(svc.Name, svc.URL, &tr)
-
-		// Broadcast test completion.
-		go s.broadcast.send("test_completed", map[string]interface{}{
-			"service_id": id, "service_name": svc.Name, "status": tr.Status,
-			"rps": tr.RPS, "avg_latency_ms": tr.AvgLatencyMs,
-		})
-
-		s.mu.Lock()
-		delete(s.runs, id)
-		prom.Global.SetRunning(len(s.runs))
-		s.mu.Unlock()
-	}()
-
-	go s.broadcast.send("test_started", map[string]interface{}{"service_id": id, "service_name": svc.Name})
+		},
+	})
+	if err != nil {
+		runError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started", "pattern": patternLabel})
 }
 
@@ -942,12 +599,26 @@ func (s *Server) reorderQueue(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) processQueue() {
 	for {
+		// On shutdown, leave the remaining items persisted for the next start.
+		if s.isShuttingDown() {
+			s.queueMu.Lock()
+			s.queueRunning = false
+			s.queueMu.Unlock()
+			return
+		}
 		item, err := s.store.PopQueue()
 		if err != nil {
 			logger.Error("queue: pop failed", logger.Fields("error", err.Error()))
 		}
 		if item == nil {
+			// Re-check under queueMu before exiting: an item enqueued after the
+			// empty pop would otherwise wait until the next enqueue (its
+			// startQueueProcessor saw queueRunning=true and did nothing).
 			s.queueMu.Lock()
+			if items, lerr := s.store.ListQueue(); lerr == nil && len(items) > 0 {
+				s.queueMu.Unlock()
+				continue
+			}
 			s.queueRunning = false
 			s.queueMu.Unlock()
 			return
@@ -956,161 +627,50 @@ func (s *Server) processQueue() {
 	}
 }
 
+// runQueuedTest runs a service's test synchronously (queue and scheduler).
+// A queue item waits for a test already running on the same service; an
+// overlapping scheduled run is skipped instead.
 func (s *Server) runQueuedTest(serviceID int64, runType ...string) {
+	cfgType := "queue"
+	if len(runType) > 0 && runType[0] != "" {
+		cfgType = runType[0]
+	}
 	svc, err := s.store.GetService(serviceID)
 	if err != nil || svc == nil {
 		logger.Warn("queue: service not found, skipping", logger.Fields("service_id", serviceID))
 		return
 	}
-
-	dur, err := time.ParseDuration(svc.Duration)
+	cfg, assertions, err := serviceConfig(svc)
 	if err != nil {
-		logger.Error("queue: invalid duration", logger.Fields("service_id", serviceID, "error", err.Error()))
+		logger.Error("queue: invalid service config", logger.Fields("service_id", serviceID, "error", err.Error()))
 		return
 	}
-	timeout, err := time.ParseDuration(svc.Timeout)
-	if err != nil {
-		timeout = 30 * time.Second
+	spec := runSpec{
+		id: serviceID, svc: svc, cfg: cfg, assertions: assertions, duration: cfg.Duration,
+		runCfg: RunConfigData{
+			Type:        cfgType,
+			Concurrency: cfg.Concurrency,
+			Duration:    svc.Duration,
+			RPS:         cfg.RPS,
+			ArrivalRate: cfg.ArrivalRate,
+			ThinkTimeMs: svc.ThinkTimeMs,
+		},
 	}
-
-	cfg := &config.Config{
-		URL:                  svc.URL,
-		Method:               strings.ToUpper(svc.Method),
-		Body:                 svc.Body,
-		Headers:              svc.Headers,
-		Concurrency:          svc.Concurrency,
-		Duration:             dur,
-		Timeout:              timeout,
-		NoUI:                 true,
-		CookieJar:            svc.CookieJar == 1,
-		HTTP2:                svc.HTTP2 != 0,
-		DisableKeepAlive:     svc.DisableKeepAlive != 0,
-		MaxIdleConns:         svc.MaxIdleConns,
-		DNSCacheEnabled:      svc.DNSCache != 0,
-		WarmupDuration:       time.Duration(svc.WarmupSeconds) * time.Second,
-		ThinkTime:            time.Duration(svc.ThinkTimeMs) * time.Millisecond,
-		ThinkTimeMax:         time.Duration(svc.ThinkTimeMaxMs) * time.Millisecond,
-		ArrivalRate:          svc.ArrivalRate,
-		WarmupConns:          svc.WarmupConns,
-		AdaptiveConcurrency:  svc.AdaptiveConcurrency != 0,
-		AdaptiveTargetMs:     svc.AdaptiveTargetMs,
-		RequestsPerIteration: svc.RequestsPerIteration,
-	}
-	if cfg.RequestsPerIteration <= 0 {
-		cfg.RequestsPerIteration = 1
-	}
-
-	// Parse scenario steps if present.
-	if svc.Steps != "" && svc.Steps != "[]" {
-		var steps []config.Step
-		if err := json.Unmarshal([]byte(svc.Steps), &steps); err == nil && len(steps) > 0 {
-			cfg.Steps = steps
+	for {
+		done, err := s.launchRun(spec)
+		switch {
+		case err == nil:
+			<-done
+			return
+		case errors.Is(err, errAlreadyRunning) && cfgType == "queue":
+			if !s.waitIdle(serviceID) {
+				return
+			}
+		default:
+			logger.Warn("test not started", logger.Fields("service_id", serviceID, "type", cfgType, "error", err.Error()))
+			return
 		}
 	}
-
-	// Parse dynamic data source if present.
-	if svc.DataSource != "" && svc.DataSource != "[]" {
-		var ds []map[string]string
-		if err := json.Unmarshal([]byte(svc.DataSource), &ds); err == nil && len(ds) > 0 {
-			cfg.DataSource = ds
-		}
-	}
-
-	// Parse validations if present.
-	if svc.Validations != "" && svc.Validations != "[]" {
-		var vals []config.Validation
-		if err := json.Unmarshal([]byte(svc.Validations), &vals); err == nil && len(vals) > 0 {
-			cfg.Validations = vals
-		}
-	}
-
-	// Parse multipart form fields if present.
-	cfg.ContentType = svc.ContentType
-	if svc.FormFields != "" && svc.FormFields != "[]" {
-		var ff []config.FormField
-		if err := json.Unmarshal([]byte(svc.FormFields), &ff); err == nil && len(ff) > 0 {
-			cfg.FormFields = ff
-		}
-	}
-
-	// Parse protocol config if present.
-	cfg.Protocol = svc.Protocol
-	if svc.ProtocolConfig != "" && svc.ProtocolConfig != "{}" {
-		var pc map[string]string
-		if err := json.Unmarshal([]byte(svc.ProtocolConfig), &pc); err == nil {
-			cfg.ProtocolConfig = pc
-		}
-	}
-
-	// Parse assertions.
-	var assertions []config.Assertion
-	if svc.Assertions != "" && svc.Assertions != "[]" {
-		_ = json.Unmarshal([]byte(svc.Assertions), &assertions)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	r := runner.New(cfg)
-
-	s.mu.Lock()
-	s.runs[serviceID] = &runState{runner: r, cancel: cancel, duration: dur}
-	prom.Global.SetRunning(len(s.runs))
-	s.mu.Unlock()
-
-	go s.broadcast.send("test_started", map[string]interface{}{"service_id": serviceID, "service_name": svc.Name})
-
-	r.Run(ctx)
-	r.Close()
-	snap := r.Metrics.Snapshot()
-
-	tr := snapshotToTestResult(snap)
-
-	// Evaluate assertions.
-	if len(assertions) > 0 {
-		tr.Status, tr.AssertionResults = evaluateAssertions(snap, assertions)
-	}
-
-	// Attach run config.
-	cfgType := "queue"
-	if len(runType) > 0 && runType[0] != "" {
-		cfgType = runType[0]
-	}
-	runCfg := RunConfigData{
-		Type:        cfgType,
-		Concurrency: cfg.Concurrency,
-		Duration:    svc.Duration,
-		RPS:         cfg.RPS,
-		ArrivalRate: cfg.ArrivalRate,
-		ThinkTimeMs: svc.ThinkTimeMs,
-	}
-	runCfgJSON, _ := json.Marshal(runCfg)
-	tr.RunConfig = string(runCfgJSON)
-
-	if saveErr := s.store.SaveTestResult(serviceID, &tr); saveErr != nil {
-		logger.Error("queue: failed to save test result", logger.Fields("service_id", serviceID, "error", saveErr.Error()))
-	}
-
-	// Update Prometheus metrics.
-	errRate := 0.0
-	if tr.TotalReqs > 0 {
-		errRate = float64(tr.Errors) / float64(tr.TotalReqs) * 100
-	}
-	prom.Global.RecordTestComplete(tr.Status != "fail", tr.TotalReqs, tr.Errors, tr.RPS, tr.AvgLatencyMs, tr.P95LatencyMs, errRate)
-
-	// Send notifications.
-	go s.sendNotification(svc.Name, svc.URL, &tr)
-
-	// Broadcast test completion.
-	go s.broadcast.send("test_completed", map[string]interface{}{
-		"service_id": serviceID, "service_name": svc.Name, "status": tr.Status,
-		"rps": tr.RPS, "avg_latency_ms": tr.AvgLatencyMs,
-	})
-
-	s.mu.Lock()
-	delete(s.runs, serviceID)
-	prom.Global.SetRunning(len(s.runs))
-	s.mu.Unlock()
 }
 
 func (s *Server) handleBulkQueueAdd(w http.ResponseWriter, r *http.Request) {

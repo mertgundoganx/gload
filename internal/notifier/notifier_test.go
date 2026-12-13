@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -142,5 +143,22 @@ func TestNotifySkipsEmpty(t *testing.T) {
 	Notify("", srv.URL, "", "", TestResult{})
 	if calls != 1 {
 		t.Errorf("expected 1 call (slack only), got %d", calls)
+	}
+}
+
+func TestWebhookErrorDoesNotLeakURL(t *testing.T) {
+	secret := "SUPERSECRETTOKEN"
+	err := SendSlack("http://127.0.0.1:1/services/T000/B000/"+secret, TestResult{ServiceName: "x"})
+	if err == nil {
+		t.Fatal("expected a connection error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error leaks the webhook secret: %v", err)
+	}
+}
+
+func TestEmailHeaderValueStripsCRLF(t *testing.T) {
+	if got := headerValue("svc\r\nBcc: victim@example.com"); strings.ContainsAny(got, "\r\n") {
+		t.Errorf("headerValue kept CR/LF: %q", got)
 	}
 }

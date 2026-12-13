@@ -13,6 +13,39 @@ import (
 	"github.com/mertgundoganx/gload/internal/storage"
 )
 
+// sparklinePoints is how many timeline points list views send: enough for the
+// dashboard sparklines, a fraction of a long run's full timeline (which the
+// detail page still loads).
+const sparklinePoints = 60
+
+// sparklineTimeline evenly downsamples a timeline JSON array to at most
+// sparklinePoints entries, always keeping the last point.
+func sparklineTimeline(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var pts []json.RawMessage
+	if err := json.Unmarshal(raw, &pts); err != nil || len(pts) <= sparklinePoints {
+		return raw
+	}
+	out := make([]json.RawMessage, 0, sparklinePoints)
+	step := float64(len(pts)-1) / float64(sparklinePoints-1)
+	for i := 0; i < sparklinePoints; i++ {
+		out = append(out, pts[int(float64(i)*step+0.5)])
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return raw
+	}
+	return data
+}
+
+// allowedMethods are the HTTP methods a service may use. Anything else is
+// rejected (it is also rendered in the UI, so it must not carry markup).
+var allowedMethods = map[string]bool{
+	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true,
+}
+
 // validateServiceInput checks required fields and returns an error message, or "" if valid.
 func validateServiceInput(svc *storage.Service) string {
 	if strings.TrimSpace(svc.Name) == "" {
@@ -24,6 +57,21 @@ func validateServiceInput(svc *storage.Service) string {
 	u, err := url.Parse(svc.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
 		return "url must be a valid http(s) or ws(s) URL"
+	}
+	if m := strings.ToUpper(strings.TrimSpace(svc.Method)); m != "" && !allowedMethods[m] {
+		return "method must be one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
+	}
+	if svc.Steps != "" && svc.Steps != "[]" {
+		var steps []struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal([]byte(svc.Steps), &steps) == nil {
+			for _, st := range steps {
+				if m := strings.ToUpper(strings.TrimSpace(st.Method)); m != "" && !allowedMethods[m] {
+					return "step method must be one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
+				}
+			}
+		}
 	}
 	if svc.Concurrency < 1 || svc.Concurrency > 100000 {
 		return "concurrency must be between 1 and 100,000"
@@ -229,10 +277,12 @@ func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
 			item.IsRunning = true
 			item.RunningKind = rs.kind
 			live := snapshotJSONWithProgress(rs.runner.Metrics.Snapshot(), rs.duration)
+			live.Timeline = sparklineTimeline(live.Timeline)
 			item.Live = &live
 		}
 		if last := lastResults[svc.ID]; last != nil {
 			sd := testResultToSnapshot(last)
+			sd.Timeline = sparklineTimeline(sd.Timeline)
 			item.LastResult = &sd
 		}
 		item.Capacity = parseCapacityBadge(capResults[svc.ID])
@@ -304,10 +354,12 @@ func (s *Server) listServicesPaged(w http.ResponseWriter, r *http.Request, wsSlu
 			item.IsRunning = true
 			item.RunningKind = rs.kind
 			live := snapshotJSONWithProgress(rs.runner.Metrics.Snapshot(), rs.duration)
+			live.Timeline = sparklineTimeline(live.Timeline)
 			item.Live = &live
 		}
 		if last := lastResults[svc.ID]; last != nil {
 			sd := testResultToSnapshot(last)
+			sd.Timeline = sparklineTimeline(sd.Timeline)
 			item.LastResult = &sd
 		}
 		item.Capacity = parseCapacityBadge(capResults[svc.ID])
@@ -444,16 +496,20 @@ func (s *Server) updateService(w http.ResponseWriter, r *http.Request, id int64)
 }
 
 func (s *Server) deleteService(w http.ResponseWriter, _ *http.Request, id int64) {
-	// Prevent deletion while a test is running.
-	s.mu.RLock()
+	// Prevent deletion while a test is running. The lock is held across the
+	// delete so a run cannot register in between (see canStartLocked).
+	s.mu.Lock()
 	_, running := s.runs[id]
-	s.mu.RUnlock()
+	var err error
+	if !running {
+		err = s.store.DeleteService(id)
+	}
+	s.mu.Unlock()
 	if running {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Cannot delete service while a test is running. Stop the test first."})
 		return
 	}
-
-	if err := s.store.DeleteService(id); err != nil {
+	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -564,17 +620,21 @@ func (s *Server) handleBulkDelete(w http.ResponseWriter, r *http.Request) {
 	deleted := 0
 	skipped := 0
 	for _, id := range body.IDs {
-		s.mu.RLock()
+		s.mu.Lock()
 		_, running := s.runs[id]
-		s.mu.RUnlock()
+		var err error
+		if !running {
+			err = s.store.DeleteService(id)
+		}
+		s.mu.Unlock()
 		if running {
 			skipped++
 			continue
 		}
-		if err := s.store.DeleteService(id); err == nil {
+		if err == nil {
 			deleted++
 			go s.broadcast.send("service_deleted", map[string]int64{"id": id})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted})
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": deleted, "skipped": skipped})
 }

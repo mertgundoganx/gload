@@ -92,3 +92,35 @@ func TestMultipleSamePlaceholder(t *testing.T) {
 		t.Error("not replaced")
 	}
 }
+
+func TestGenerateEdgeCases(t *testing.T) {
+	cases := map[string]string{
+		"a {{gen.nope}} b":    "a {{gen.nope}} b",
+		"head {{gen.unclosed": "head {{gen.unclosed",
+		"{{gen.}}":            "{{gen.}}",
+		"plain":               "plain",
+	}
+	for in, want := range cases {
+		if got := Generate(in); got != want {
+			t.Errorf("Generate(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	got := Generate("x{{gen.{{gen.bool}}}}y")
+	if got != "x{{gen.true}}y" && got != "x{{gen.false}}y" {
+		t.Errorf("nested placeholder: %q", got)
+	}
+
+	got = Generate("{{gen.int100}}-{{gen.int100}}-{{gen.uuid}}")
+	if strings.Contains(got, "{{") || strings.Count(got, "-") != 6 {
+		t.Errorf("multiple placeholders not all replaced: %q", got)
+	}
+}
+
+func BenchmarkGenerate(b *testing.B) {
+	const body = `{"id":"{{gen.uuid}}","email":"{{gen.email}}","n":{{gen.int}},"ts":"{{gen.timestamp}}"}`
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = Generate(body)
+	}
+}

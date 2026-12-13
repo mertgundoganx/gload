@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/mertgundoganx/gload/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mertgundoganx/gload/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://codecov.io/gh/mertgundoganx/gload"><img alt="Coverage" src="https://codecov.io/gh/mertgundoganx/gload/graph/badge.svg"></a>
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white">
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green">
   <img alt="Protocols" src="https://img.shields.io/badge/protocols-HTTP%20%C2%B7%20WS%20%C2%B7%20GraphQL%20%C2%B7%20gRPC%20%C2%B7%20TCP-7c3aed">
   <img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen">
@@ -41,6 +41,7 @@ gload is a load-testing tool that grows with you. Fire a quick test from the ter
 - [How it compares](#how-it-compares)
 - [Quick Start](#quick-start)
 - [Usage](#usage)
+- [Security](#security)
 - [Web UI Guide](#web-ui-guide)
 - [Configuration](#configuration)
 - [Capacity & Launch Simulation](#capacity--launch-simulation)
@@ -165,7 +166,7 @@ simple. Pick what fits your job.</sub>
 
 ### Prerequisites
 
-- Go 1.26 or later
+- Go 1.27 or later
 - (Optional) Docker and Docker Compose for the full monitoring stack
 
 ### Install from Source
@@ -180,24 +181,27 @@ The binary is placed in the current directory as `./gload`.
 
 ### Docker
 
-Pull the prebuilt multi-arch image (linux/amd64 + arm64) from GHCR, published on each release:
+Pull the prebuilt multi-arch image (linux/amd64 + arm64) from GHCR, published on each release. The container listens on all interfaces, so it needs an access token of at least 16 characters (see [Security](#security)):
 
 ```bash
-docker run -p 8080:8080 -v gload-data:/home/app/.gload ghcr.io/mertgundoganx/gload:latest --web
+export GLOAD_TOKEN=$(openssl rand -hex 24)
+docker run -p 8080:8080 -e GLOAD_TOKEN -v gload-data:/home/app/.gload ghcr.io/mertgundoganx/gload:latest
 ```
 
-Or build it yourself:
+Open http://localhost:8080 and sign in with the token. Or build the image yourself:
 
 ```bash
 docker build -t gload:latest .
-docker run -p 8080:8080 -v gload-data:/home/app/.gload gload:latest --web
+docker run -p 8080:8080 -e GLOAD_TOKEN -v gload-data:/home/app/.gload gload:latest
 ```
 
 ### Docker Compose (Full Stack)
 
-Start gload with Prometheus and Grafana:
+Start gload with Prometheus and Grafana. Both secrets are required; compose refuses to start without them:
 
 ```bash
+export GLOAD_TOKEN=$(openssl rand -hex 24)
+export GRAFANA_ADMIN_PASSWORD='choose-a-password'
 make compose
 ```
 
@@ -205,9 +209,9 @@ This starts three services:
 
 | Service | URL | Credentials |
 |---|---|---|
-| gload | http://localhost:8080 | -- |
-| Prometheus | http://localhost:9090 | -- |
-| Grafana | http://localhost:3000 | admin / gload |
+| gload | http://localhost:8080 | `GLOAD_TOKEN` |
+| Prometheus | http://localhost:9090 (loopback only) | -- |
+| Grafana | http://localhost:3000 | admin / `GRAFANA_ADMIN_PASSWORD` |
 
 Stop the stack:
 
@@ -255,6 +259,8 @@ gload -u https://api.example.com/health -c 10 -d 10s --no-ui
 | `--no-ui` | `false` | Disable TUI, print summary only (CI mode) |
 | `--web` | `false` | Start web UI server |
 | `--port` | `8080` | Web server port |
+| `--bind` | `127.0.0.1` | Listen address for `--web`/`--worker` (env `GLOAD_BIND`); anything other than loopback requires `GLOAD_TOKEN` |
+| `--tls-cert`, `--tls-key` | -- | Serve HTTPS with this certificate and key |
 | `--worker` | `false` | Run as a distributed worker node |
 | `--workers` | -- | Comma-separated worker URLs |
 | `--log-level` | `info` | Log level (debug, info, warn, error) |
@@ -266,21 +272,60 @@ gload -u https://api.example.com/health -c 10 -d 10s --no-ui
 Start the web dashboard:
 
 ```bash
-gload --web                # default port 8080
-gload --web --port 8080    # custom port
+gload --web                # default port 8080, this machine only
+gload --web --port 9000    # custom port
 ```
 
-Then open `http://localhost:8080` (or the custom port) in your browser.
+Then open `http://localhost:8080` (or the custom port) in your browser. By default the server only listens on `127.0.0.1`; to reach it from other machines, see [Security](#security).
 
 ### Docker
 
 ```bash
-# Web UI
-docker run -p 8080:8080 -v gload-data:/home/app/.gload gload:latest --web
+# Web UI (requires GLOAD_TOKEN, see Security)
+docker run -p 8080:8080 -e GLOAD_TOKEN -v gload-data:/home/app/.gload gload:latest
 
 # CLI mode
 docker run --rm gload:latest -u https://api.example.com/health -c 50 -d 30s --no-ui
 ```
+
+---
+
+## Security
+
+gload can send large volumes of traffic to any URL, so its web UI and API are treated as sensitive.
+
+**Local by default.** `gload --web` and `gload --worker` listen on `127.0.0.1` only. On loopback no token is needed; requests whose `Host` header is not a local name (`localhost`, `127.0.0.1`, `::1`, `*.localhost`) are rejected, which blocks DNS-rebinding attacks from web pages you visit.
+
+**Token required off-loopback.** To listen on another address, set an access token of at least 16 characters. The server refuses to start without one:
+
+```bash
+export GLOAD_TOKEN=$(openssl rand -hex 24)
+gload --web --bind 0.0.0.0
+```
+
+- The browser UI shows a sign-in page; after signing in, an `HttpOnly`, `SameSite=Strict` session cookie is used (derived from the token, never the token itself). Use the sign-out button in the header to end the session.
+- API clients send `Authorization: Bearer $GLOAD_TOKEN`:
+
+  ```bash
+  curl -H "Authorization: Bearer $GLOAD_TOKEN" http://gload.example.com:8080/api/services
+  ```
+
+- `/health`, `/ready`, `/metrics`, `/login` and static assets stay public, so load balancers and Prometheus can reach them. `/health` only reports a status to unauthenticated callers.
+
+**Cross-site requests** that change state (POST, PUT, DELETE, …) from other origins are rejected in every mode, and pages are served with a strict Content Security Policy. The UI loads no third-party resources (fonts are self-hosted).
+
+**HTTPS.** Pass `--tls-cert` and `--tls-key` to serve HTTPS directly (the session cookie is then `Secure` and HSTS is sent), or put gload behind a TLS-terminating reverse proxy.
+
+| Variable | Purpose |
+|---|---|
+| `GLOAD_TOKEN` | Access token for the web UI/API (and default token for workers). Required when binding off-loopback. |
+| `GLOAD_BIND` | Default for `--bind`. The Docker image sets `0.0.0.0`. |
+| `GLOAD_WORKER_TOKEN` | Token the controller sends to workers, and workers require. Defaults to `GLOAD_TOKEN`. |
+| `GLOAD_ALLOWED_HOSTS` | Extra comma-separated host names accepted in token-less (loopback) mode, e.g. a local reverse-proxy name. |
+| `GLOAD_WS_ORIGINS` | Extra origins allowed to open the live WebSocket. |
+| `GLOAD_PPROF` | Set to `1` to enable `/debug/pprof` (still behind the token). |
+
+The SQLite database (`~/.gload/gload.db`) is created with owner-only permissions. Secrets such as webhook URLs and SMTP passwords are masked in API responses but not encrypted at rest. See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ---
 
@@ -371,6 +416,7 @@ Select any two test results and generate a side-by-side comparison report. Metri
 | `warmup_conns` | int | `0` | Pre-establish N connections before test |
 | `adaptive_concurrency` | bool | `false` | Auto-scale workers to hit target latency |
 | `adaptive_target_ms` | float | `500` | Target P95 latency for adaptive mode |
+| `circuit_breaker` | bool | `false` | After 10 consecutive failures, stop sending for 3 s, then let a single probe request through; resume when it succeeds. Off by default so error rates reflect what users would see |
 | `cookie_jar` | bool | `false` | Enable per-worker cookie persistence |
 | `content_type` | string | `json` | Body encoding: `json`, `form`, `multipart` |
 | `protocol` | string | `http` | Protocol plugin: `http`, `websocket`, `graphql`, `grpc`, `tcp` |
@@ -906,14 +952,14 @@ The docker-compose stack includes a pre-provisioned Grafana instance with dashbo
 
 ```bash
 make compose
-# Open http://localhost:3000 (admin / gload)
+# Open http://localhost:3000 (admin / $GRAFANA_ADMIN_PASSWORD)
 ```
 
 The provisioning files are in `monitoring/grafana/provisioning/` and `monitoring/grafana/dashboards/`.
 
 ### Profiling (pprof)
 
-Standard Go pprof endpoints are available when the web server is running:
+Standard Go pprof endpoints are available when the web server is started with `GLOAD_PPROF=1` (they sit behind the access token when one is set):
 
 | Endpoint | Description |
 |---|---|
@@ -930,6 +976,8 @@ go tool pprof http://localhost:8080/debug/pprof/heap
 ---
 
 ## API Reference
+
+When `GLOAD_TOKEN` is set, every `/api/*` call needs `Authorization: Bearer $GLOAD_TOKEN` (the examples below assume a local, token-less server).
 
 ### Services
 
@@ -1157,13 +1205,19 @@ Split load across multiple worker nodes to generate higher throughput.
 
 ### Start Worker Nodes
 
+Workers execute whatever test the controller sends them, so they require a token whenever they listen off-loopback. Use the same value on the controller and every worker:
+
 ```bash
+export GLOAD_WORKER_TOKEN=$(openssl rand -hex 24)   # share with the controller
+
 # On machine 1
-gload --worker --port 8081
+gload --worker --bind 0.0.0.0 --port 8081
 
 # On machine 2
-gload --worker --port 8082
+gload --worker --bind 0.0.0.0 --port 8082
 ```
+
+The controller sends `GLOAD_WORKER_TOKEN` (or `GLOAD_TOKEN` when unset) as a bearer token. A worker that rejects it is shown as **Token rejected** in Settings.
 
 ### Configure Workers
 
@@ -1210,7 +1264,7 @@ Keyboard shortcuts are available in the web dashboard. Refer to the in-app help 
 
 ### Prerequisites
 
-- Go 1.26+
+- Go 1.27+
 - (Optional) `golangci-lint` for linting
 - (Optional) the standalone [Tailwind CSS CLI](https://tailwindcss.com/blog/standalone-cli) for regenerating the web UI stylesheet
 

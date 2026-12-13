@@ -28,7 +28,7 @@ func setupTestServer(t *testing.T) (*Server, *httptest.Server) {
 	t.Cleanup(func() { store.Close() })
 
 	srv := New(store)
-	httpSrv, err := srv.CreateHTTPServer(0)
+	httpSrv, err := srv.CreateHTTPServer("127.0.0.1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

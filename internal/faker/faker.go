@@ -5,59 +5,75 @@ import (
 	"encoding/hex"
 	"fmt"
 	mrand "math/rand"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// Generate replaces {{gen.XXX}} placeholders with random values.
+// generators maps a placeholder name (the part after "gen.") to its value
+// generator. Built once: Generate runs on every request.
+var generators = map[string]func() string{
+	"uuid":       genUUID,
+	"timestamp":  func() string { return time.Now().UTC().Format(time.RFC3339) },
+	"unix":       func() string { return strconv.FormatInt(time.Now().Unix(), 10) },
+	"unix_ms":    func() string { return strconv.FormatInt(time.Now().UnixMilli(), 10) },
+	"date":       func() string { return time.Now().UTC().Format("2006-01-02") },
+	"email":      genEmail,
+	"name":       genName,
+	"first_name": genFirstName,
+	"last_name":  genLastName,
+	"phone":      genPhone,
+	"int":        func() string { return strconv.Itoa(mrand.Intn(10000)) },
+	"int100":     func() string { return strconv.Itoa(mrand.Intn(100)) },
+	"int1000":    func() string { return strconv.Itoa(mrand.Intn(1000)) },
+	"float":      func() string { return strconv.FormatFloat(mrand.Float64()*1000, 'f', 2, 64) },
+	"bool":       func() string { return strconv.FormatBool(mrand.Intn(2) == 0) },
+	"hex16":      func() string { return randomHex(16) },
+	"hex32":      func() string { return randomHex(32) },
+	"alpha8":     func() string { return randomAlpha(8) },
+	"alpha16":    func() string { return randomAlpha(16) },
+	"alnum12":    func() string { return randomAlnum(12) },
+	"ip":         genIP,
+	"useragent":  genUserAgent,
+	"paragraph":  genParagraph,
+	"word":       genWord,
+	"color":      genColor,
+	"country":    genCountry,
+	"city":       genCity,
+}
+
+const genPrefix = "{{gen."
+
+// Generate replaces {{gen.XXX}} placeholders with random values, in a single
+// pass over s. Unknown placeholders are left as they are.
 func Generate(s string) string {
-	// Fast path: no placeholders
-	if !strings.Contains(s, "{{gen.") {
+	i := strings.Index(s, genPrefix)
+	if i < 0 {
 		return s
 	}
-
-	replacements := map[string]func() string{
-		"{{gen.uuid}}":       genUUID,
-		"{{gen.timestamp}}":  func() string { return time.Now().UTC().Format(time.RFC3339) },
-		"{{gen.unix}}":       func() string { return fmt.Sprintf("%d", time.Now().Unix()) },
-		"{{gen.unix_ms}}":    func() string { return fmt.Sprintf("%d", time.Now().UnixMilli()) },
-		"{{gen.date}}":       func() string { return time.Now().UTC().Format("2006-01-02") },
-		"{{gen.email}}":      genEmail,
-		"{{gen.name}}":       genName,
-		"{{gen.first_name}}": genFirstName,
-		"{{gen.last_name}}":  genLastName,
-		"{{gen.phone}}":      genPhone,
-		"{{gen.int}}":        func() string { return fmt.Sprintf("%d", mrand.Intn(10000)) },
-		"{{gen.int100}}":     func() string { return fmt.Sprintf("%d", mrand.Intn(100)) },
-		"{{gen.int1000}}":    func() string { return fmt.Sprintf("%d", mrand.Intn(1000)) },
-		"{{gen.float}}":      func() string { return fmt.Sprintf("%.2f", mrand.Float64()*1000) },
-		"{{gen.bool}}": func() string {
-			if mrand.Intn(2) == 0 {
-				return "true"
-			}
-			return "false"
-		},
-		"{{gen.hex16}}":     func() string { return randomHex(16) },
-		"{{gen.hex32}}":     func() string { return randomHex(32) },
-		"{{gen.alpha8}}":    func() string { return randomAlpha(8) },
-		"{{gen.alpha16}}":   func() string { return randomAlpha(16) },
-		"{{gen.alnum12}}":   func() string { return randomAlnum(12) },
-		"{{gen.ip}}":        genIP,
-		"{{gen.useragent}}": genUserAgent,
-		"{{gen.paragraph}}": genParagraph,
-		"{{gen.word}}":      genWord,
-		"{{gen.color}}":     genColor,
-		"{{gen.country}}":   genCountry,
-		"{{gen.city}}":      genCity,
-	}
-
-	result := s
-	for placeholder, genFn := range replacements {
-		for strings.Contains(result, placeholder) {
-			result = strings.Replace(result, placeholder, genFn(), 1)
+	var b strings.Builder
+	b.Grow(len(s) + 32)
+	for i >= 0 {
+		b.WriteString(s[:i])
+		rest := s[i+len(genPrefix):]
+		end := strings.Index(rest, "}}")
+		if end < 0 {
+			s = s[i:]
+			break
 		}
+		if fn, ok := generators[rest[:end]]; ok {
+			b.WriteString(fn())
+			s = rest[end+2:]
+		} else {
+			// Not a known placeholder: keep its first byte and rescan, so a
+			// placeholder nested inside it is still found.
+			b.WriteByte(s[i])
+			s = s[i+1:]
+		}
+		i = strings.Index(s, genPrefix)
 	}
-	return result
+	b.WriteString(s)
+	return b.String()
 }
 
 func genUUID() string {
@@ -132,4 +148,3 @@ func genParagraph() string {
 	}
 	return strings.Join(w, " ") + "."
 }
-
