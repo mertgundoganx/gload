@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-13
+
+### Upgrading from 1.x
+
+- `gload --web` and `gload --worker` now listen on `127.0.0.1`. To reach them
+  from other machines, set a token and bind explicitly:
+  `GLOAD_TOKEN=$(openssl rand -hex 24) gload --web --bind 0.0.0.0`.
+- Docker: the image listens on `0.0.0.0` and refuses to start without
+  `GLOAD_TOKEN` (`docker run -e GLOAD_TOKEN=... -p 8080:8080 ...`). The
+  `latest` tag moves to 2.0.0; use the `1.1.0` tag to stay on 1.x.
+- `docker compose`: set `GLOAD_TOKEN` and `GRAFANA_ADMIN_PASSWORD`;
+  Prometheus is now published on loopback only.
+- Distributed testing: use the same `GLOAD_WORKER_TOKEN` (or `GLOAD_TOKEN`) on
+  the controller and every worker, and start workers with `--bind 0.0.0.0`.
+- Scripts calling the API of a token-protected server must send
+  `Authorization: Bearer $GLOAD_TOKEN`.
+- The circuit breaker is off by default; enable it per service if you relied
+  on it.
+- Go users: the module path is now `github.com/mertgundoganx/gload/v2`.
+
 ### Security
 
 - **The web UI and worker now listen on `127.0.0.1` by default** (previously
@@ -345,7 +365,8 @@ web UI — from a one-line CLI test to answering "can my system survive launch d
 - Multi-tenancy with workspaces; data-retention policy (auto-purge old results).
 - Import/export services as JSON.
 
-[Unreleased]: https://github.com/mertgundoganx/gload/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/mertgundoganx/gload/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/mertgundoganx/gload/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/mertgundoganx/gload/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/mertgundoganx/gload/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/mertgundoganx/gload/compare/v1.0.0...v1.0.1

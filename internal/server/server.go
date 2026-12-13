@@ -26,7 +26,7 @@ import (
 )
 
 // AppVersion is set from main to expose via the /api/version endpoint.
-var AppVersion = "1.1.0"
+var AppVersion = "2.0.0"
 
 type runState struct {
 	runner   *runner.Runner
