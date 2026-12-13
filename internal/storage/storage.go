@@ -46,6 +46,7 @@ type Service struct {
 	ProtocolConfig       string            `json:"protocol_config"` // JSON map of plugin-specific config
 	WarmupConns          int               `json:"warmup_conns"`
 	AdaptiveConcurrency  int               `json:"adaptive_concurrency"`
+	CircuitBreaker       int               `json:"circuit_breaker"`
 	AdaptiveTargetMs     float64           `json:"adaptive_target_ms"`
 	RequestsPerIteration int               `json:"requests_per_iteration"`
 	CreatedAt            time.Time         `json:"created_at"`
@@ -103,32 +104,34 @@ func DefaultDBPath() (string, error) {
 
 // New opens (or creates) a SQLite database at dbPath and initializes tables.
 func New(dbPath string) (*Storage, error) {
+	// The database holds secrets (SMTP password, webhook URLs, service auth
+	// headers): keep the directory and files private to the owner.
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create db directory: %w", err)
 	}
+	if f, err := os.OpenFile(dbPath, os.O_RDONLY|os.O_CREATE, 0o600); err == nil {
+		f.Close()
+	}
+	tightenPerms(dbPath)
 
-	db, err := sql.Open("sqlite", dbPath)
+	// Pragmas go in the DSN so every pooled connection gets them, including
+	// one the pool opens to replace a broken connection (an Exec'd pragma
+	// applies to a single connection only). WAL + busy_timeout let writers
+	// wait for the lock instead of failing with "database is locked".
+	dsn := "file:" + dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +
+		"&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-
-	// Enable WAL mode, foreign keys, and a busy timeout so concurrent
-	// writers wait for the lock instead of failing with "database is locked".
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("exec %s: %w", pragma, err)
-		}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open db: %w", err)
 	}
 
-	// SQLite allows a single writer at a time; cap the pool to avoid
-	// contention while still allowing concurrent readers under WAL.
+	// SQLite allows a single writer at a time; one connection serialises all
+	// access, which avoids lock contention entirely for this workload.
 	db.SetMaxOpenConns(1)
 	db.SetConnMaxLifetime(0)
 
@@ -269,6 +272,7 @@ CREATE INDEX IF NOT EXISTS idx_capacity_runs_service ON capacity_runs(service_id
 		"ALTER TABLE services ADD COLUMN adaptive_target_ms REAL DEFAULT 500",
 		"ALTER TABLE services ADD COLUMN requests_per_iteration INTEGER DEFAULT 1",
 		"ALTER TABLE test_results ADD COLUMN run_config TEXT DEFAULT '{}'",
+		"ALTER TABLE services ADD COLUMN circuit_breaker INTEGER DEFAULT 0",
 	}
 	for _, m := range migrations {
 		_, _ = db.Exec(m) // ignore "duplicate column" errors
@@ -383,7 +387,7 @@ func (s *Storage) GetAllSettings() (map[string]string, error) {
 
 // ListServices returns all services ordered by id.
 func (s *Storage) ListServices() ([]Service, error) {
-	rows, err := s.db.Query(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, created_at, updated_at FROM services ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, circuit_breaker, created_at, updated_at FROM services ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +458,7 @@ func (s *Storage) ListServicesPaged(page, perPage int, search, sortBy, sortDir s
 	offset := (page - 1) * perPage
 
 	query := fmt.Sprintf(
-		`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, created_at, updated_at FROM services WHERE %s ORDER BY %s %s LIMIT ? OFFSET ?`,
+		`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, circuit_breaker, created_at, updated_at FROM services WHERE %s ORDER BY %s %s LIMIT ? OFFSET ?`,
 		where, sortBy, sortDir,
 	)
 	args = append(args, perPage, offset)
@@ -486,9 +490,15 @@ func (s *Storage) ListServicesPaged(page, perPage int, search, sortBy, sortDir s
 	}, nil
 }
 
+// ServiceExists reports whether a service with the given id exists.
+func (s *Storage) ServiceExists(id int64) bool {
+	var one int
+	return s.db.QueryRow("SELECT 1 FROM services WHERE id = ?", id).Scan(&one) == nil
+}
+
 // GetService returns a single service by id, or nil if not found.
 func (s *Storage) GetService(id int64) (*Service, error) {
-	row := s.db.QueryRow(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, created_at, updated_at FROM services WHERE id = ?`, id)
+	row := s.db.QueryRow(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, circuit_breaker, created_at, updated_at FROM services WHERE id = ?`, id)
 	svc, err := scanServiceRow(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -546,8 +556,8 @@ func (s *Storage) CreateService(svc *Service) error {
 		protocolConfigStr = "{}"
 	}
 
-	res, err := s.db.Exec(`INSERT INTO services (name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		svc.Name, svc.URL, svc.Method, string(headersJSON), svc.Body, svc.Concurrency, svc.Duration, svc.Timeout, svc.Tags, svc.GroupName, stepsStr, dataSourceStr, assertionsStr, profilesStr, svc.CookieJar, svc.WorkspaceID, svc.HTTP2, svc.DisableKeepAlive, svc.MaxIdleConns, svc.DNSCache, svc.WarmupSeconds, svc.ThinkTimeMs, svc.ThinkTimeMaxMs, svc.ArrivalRate, validationsStr, contentTypeStr, formFieldsStr, protocolStr, protocolConfigStr, svc.WarmupConns, svc.AdaptiveConcurrency, svc.AdaptiveTargetMs, svc.RequestsPerIteration)
+	res, err := s.db.Exec(`INSERT INTO services (name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, circuit_breaker) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		svc.Name, svc.URL, svc.Method, string(headersJSON), svc.Body, svc.Concurrency, svc.Duration, svc.Timeout, svc.Tags, svc.GroupName, stepsStr, dataSourceStr, assertionsStr, profilesStr, svc.CookieJar, svc.WorkspaceID, svc.HTTP2, svc.DisableKeepAlive, svc.MaxIdleConns, svc.DNSCache, svc.WarmupSeconds, svc.ThinkTimeMs, svc.ThinkTimeMaxMs, svc.ArrivalRate, validationsStr, contentTypeStr, formFieldsStr, protocolStr, protocolConfigStr, svc.WarmupConns, svc.AdaptiveConcurrency, svc.AdaptiveTargetMs, svc.RequestsPerIteration, svc.CircuitBreaker)
 	if err != nil {
 		return err
 	}
@@ -609,8 +619,8 @@ func (s *Storage) UpdateService(svc *Service) error {
 		protocolConfigStr = "{}"
 	}
 
-	res, err := s.db.Exec(`UPDATE services SET name=?, url=?, method=?, headers=?, body=?, concurrency=?, duration=?, timeout=?, tags=?, group_name=?, steps=?, data_source=?, assertions=?, profiles=?, cookie_jar=?, workspace_id=?, http2=?, disable_keep_alive=?, max_idle_conns=?, dns_cache=?, warmup_seconds=?, think_time_ms=?, think_time_max_ms=?, arrival_rate=?, validations=?, content_type=?, form_fields=?, protocol=?, protocol_config=?, warmup_conns=?, adaptive_concurrency=?, adaptive_target_ms=?, requests_per_iteration=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-		svc.Name, svc.URL, svc.Method, string(headersJSON), svc.Body, svc.Concurrency, svc.Duration, svc.Timeout, svc.Tags, svc.GroupName, stepsStr, dataSourceStr, assertionsStr, profilesStr, svc.CookieJar, svc.WorkspaceID, svc.HTTP2, svc.DisableKeepAlive, svc.MaxIdleConns, svc.DNSCache, svc.WarmupSeconds, svc.ThinkTimeMs, svc.ThinkTimeMaxMs, svc.ArrivalRate, validationsStr, contentTypeStr, formFieldsStr, protocolStr, protocolConfigStr, svc.WarmupConns, svc.AdaptiveConcurrency, svc.AdaptiveTargetMs, svc.RequestsPerIteration, svc.ID)
+	res, err := s.db.Exec(`UPDATE services SET name=?, url=?, method=?, headers=?, body=?, concurrency=?, duration=?, timeout=?, tags=?, group_name=?, steps=?, data_source=?, assertions=?, profiles=?, cookie_jar=?, workspace_id=?, http2=?, disable_keep_alive=?, max_idle_conns=?, dns_cache=?, warmup_seconds=?, think_time_ms=?, think_time_max_ms=?, arrival_rate=?, validations=?, content_type=?, form_fields=?, protocol=?, protocol_config=?, warmup_conns=?, adaptive_concurrency=?, adaptive_target_ms=?, requests_per_iteration=?, circuit_breaker=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+		svc.Name, svc.URL, svc.Method, string(headersJSON), svc.Body, svc.Concurrency, svc.Duration, svc.Timeout, svc.Tags, svc.GroupName, stepsStr, dataSourceStr, assertionsStr, profilesStr, svc.CookieJar, svc.WorkspaceID, svc.HTTP2, svc.DisableKeepAlive, svc.MaxIdleConns, svc.DNSCache, svc.WarmupSeconds, svc.ThinkTimeMs, svc.ThinkTimeMaxMs, svc.ArrivalRate, validationsStr, contentTypeStr, formFieldsStr, protocolStr, protocolConfigStr, svc.WarmupConns, svc.AdaptiveConcurrency, svc.AdaptiveTargetMs, svc.RequestsPerIteration, svc.CircuitBreaker, svc.ID)
 	if err != nil {
 		return err
 	}
@@ -814,10 +824,18 @@ func (s *Storage) DeleteResult(serviceID, resultID int64) error {
 	return err
 }
 
+// dbTime normalises a time before storing it: UTC, without the monotonic
+// clock reading (which the driver would otherwise serialise as "m=+…").
+func dbTime(t time.Time) time.Time { return t.UTC().Round(0) }
+
+// sqliteTimestamp formats t like SQLite's CURRENT_TIMESTAMP (UTC), so it
+// compares correctly against created_at columns filled by that default.
+func sqliteTimestamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05") }
+
 // PurgeOldResults deletes test results older than the given time.
 // Returns the number of deleted rows.
 func (s *Storage) PurgeOldResults(before time.Time) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM test_results WHERE created_at < ?`, before)
+	res, err := s.db.Exec(`DELETE FROM test_results WHERE created_at < ?`, sqliteTimestamp(before))
 	if err != nil {
 		return 0, err
 	}
@@ -829,7 +847,7 @@ func (s *Storage) PurgeOldResults(before time.Time) (int64, error) {
 func scanService(rows *sql.Rows) (Service, error) {
 	var svc Service
 	var headersStr string
-	if err := rows.Scan(&svc.ID, &svc.Name, &svc.URL, &svc.Method, &headersStr, &svc.Body, &svc.Concurrency, &svc.Duration, &svc.Timeout, &svc.Tags, &svc.GroupName, &svc.Steps, &svc.DataSource, &svc.Assertions, &svc.Profiles, &svc.CookieJar, &svc.WorkspaceID, &svc.HTTP2, &svc.DisableKeepAlive, &svc.MaxIdleConns, &svc.DNSCache, &svc.WarmupSeconds, &svc.ThinkTimeMs, &svc.ThinkTimeMaxMs, &svc.ArrivalRate, &svc.Validations, &svc.ContentType, &svc.FormFields, &svc.Protocol, &svc.ProtocolConfig, &svc.WarmupConns, &svc.AdaptiveConcurrency, &svc.AdaptiveTargetMs, &svc.RequestsPerIteration, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
+	if err := rows.Scan(&svc.ID, &svc.Name, &svc.URL, &svc.Method, &headersStr, &svc.Body, &svc.Concurrency, &svc.Duration, &svc.Timeout, &svc.Tags, &svc.GroupName, &svc.Steps, &svc.DataSource, &svc.Assertions, &svc.Profiles, &svc.CookieJar, &svc.WorkspaceID, &svc.HTTP2, &svc.DisableKeepAlive, &svc.MaxIdleConns, &svc.DNSCache, &svc.WarmupSeconds, &svc.ThinkTimeMs, &svc.ThinkTimeMaxMs, &svc.ArrivalRate, &svc.Validations, &svc.ContentType, &svc.FormFields, &svc.Protocol, &svc.ProtocolConfig, &svc.WarmupConns, &svc.AdaptiveConcurrency, &svc.AdaptiveTargetMs, &svc.RequestsPerIteration, &svc.CircuitBreaker, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
 		return svc, err
 	}
 	svc.Headers = make(map[string]string)
@@ -842,7 +860,7 @@ func scanService(rows *sql.Rows) (Service, error) {
 func scanServiceRow(row *sql.Row) (Service, error) {
 	var svc Service
 	var headersStr string
-	if err := row.Scan(&svc.ID, &svc.Name, &svc.URL, &svc.Method, &headersStr, &svc.Body, &svc.Concurrency, &svc.Duration, &svc.Timeout, &svc.Tags, &svc.GroupName, &svc.Steps, &svc.DataSource, &svc.Assertions, &svc.Profiles, &svc.CookieJar, &svc.WorkspaceID, &svc.HTTP2, &svc.DisableKeepAlive, &svc.MaxIdleConns, &svc.DNSCache, &svc.WarmupSeconds, &svc.ThinkTimeMs, &svc.ThinkTimeMaxMs, &svc.ArrivalRate, &svc.Validations, &svc.ContentType, &svc.FormFields, &svc.Protocol, &svc.ProtocolConfig, &svc.WarmupConns, &svc.AdaptiveConcurrency, &svc.AdaptiveTargetMs, &svc.RequestsPerIteration, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
+	if err := row.Scan(&svc.ID, &svc.Name, &svc.URL, &svc.Method, &headersStr, &svc.Body, &svc.Concurrency, &svc.Duration, &svc.Timeout, &svc.Tags, &svc.GroupName, &svc.Steps, &svc.DataSource, &svc.Assertions, &svc.Profiles, &svc.CookieJar, &svc.WorkspaceID, &svc.HTTP2, &svc.DisableKeepAlive, &svc.MaxIdleConns, &svc.DNSCache, &svc.WarmupSeconds, &svc.ThinkTimeMs, &svc.ThinkTimeMaxMs, &svc.ArrivalRate, &svc.Validations, &svc.ContentType, &svc.FormFields, &svc.Protocol, &svc.ProtocolConfig, &svc.WarmupConns, &svc.AdaptiveConcurrency, &svc.AdaptiveTargetMs, &svc.RequestsPerIteration, &svc.CircuitBreaker, &svc.CreatedAt, &svc.UpdatedAt); err != nil {
 		return svc, err
 	}
 	svc.Headers = make(map[string]string)
@@ -899,7 +917,7 @@ func (s *Storage) CreateSchedule(sched *Schedule) error {
 	}
 	var nextRun interface{}
 	if sched.NextRun != nil {
-		nextRun = *sched.NextRun
+		nextRun = dbTime(*sched.NextRun)
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO schedules (service_id, cron_expr, enabled, next_run) VALUES (?, ?, ?, ?)`,
@@ -990,7 +1008,7 @@ func (s *Storage) UpdateScheduleEnabled(id int64, enabled bool) error {
 func (s *Storage) UpdateScheduleCron(id int64, cronExpr string, nextRun *time.Time) error {
 	var nr interface{}
 	if nextRun != nil {
-		nr = *nextRun
+		nr = dbTime(*nextRun)
 	}
 	res, err := s.db.Exec(`UPDATE schedules SET cron_expr = ?, next_run = ? WHERE id = ?`, cronExpr, nr, id)
 	if err != nil {
@@ -1006,7 +1024,7 @@ func (s *Storage) UpdateScheduleCron(id int64, cronExpr string, nextRun *time.Ti
 func (s *Storage) SetScheduleNextRun(id int64, nextRun *time.Time) error {
 	var nr interface{}
 	if nextRun != nil {
-		nr = *nextRun
+		nr = dbTime(*nextRun)
 	}
 	_, err := s.db.Exec(`UPDATE schedules SET next_run = ? WHERE id = ?`, nr, id)
 	return err
@@ -1027,9 +1045,11 @@ func (s *Storage) DeleteSchedule(id int64) error {
 
 // GetDueSchedules returns enabled schedules whose next_run is NULL or <= now.
 func (s *Storage) GetDueSchedules(now time.Time) ([]Schedule, error) {
+	// Compared in Go rather than SQL: stored times may carry different zone
+	// offsets (and older rows a different text format), which a lexical SQL
+	// comparison would get wrong. There are few schedules, so this is cheap.
 	rows, err := s.db.Query(
-		`SELECT id, service_id, cron_expr, enabled, last_run, next_run, created_at FROM schedules WHERE enabled = 1 AND (next_run IS NULL OR next_run <= ?)`,
-		now,
+		`SELECT id, service_id, cron_expr, enabled, last_run, next_run, created_at FROM schedules WHERE enabled = 1`,
 	)
 	if err != nil {
 		return nil, err
@@ -1050,6 +1070,9 @@ func (s *Storage) GetDueSchedules(now time.Time) ([]Schedule, error) {
 		}
 		if nextRun.Valid {
 			sched.NextRun = &nextRun.Time
+			if nextRun.Time.After(now) {
+				continue
+			}
 		}
 		schedules = append(schedules, sched)
 	}
@@ -1058,7 +1081,7 @@ func (s *Storage) GetDueSchedules(now time.Time) ([]Schedule, error) {
 
 // UpdateScheduleRun updates the last_run and next_run for a schedule.
 func (s *Storage) UpdateScheduleRun(id int64, lastRun, nextRun time.Time) error {
-	_, err := s.db.Exec(`UPDATE schedules SET last_run = ?, next_run = ? WHERE id = ?`, lastRun, nextRun, id)
+	_, err := s.db.Exec(`UPDATE schedules SET last_run = ?, next_run = ? WHERE id = ?`, dbTime(lastRun), dbTime(nextRun), id)
 	return err
 }
 
@@ -1252,7 +1275,7 @@ func (s *Storage) DeleteWorkspace(id int64) error {
 
 // ListServicesByWorkspace returns services filtered by workspace id.
 func (s *Storage) ListServicesByWorkspace(workspaceID int64) ([]Service, error) {
-	rows, err := s.db.Query(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, created_at, updated_at FROM services WHERE workspace_id = ? ORDER BY id`, workspaceID)
+	rows, err := s.db.Query(`SELECT id, name, url, method, headers, body, concurrency, duration, timeout, tags, group_name, steps, data_source, assertions, profiles, cookie_jar, workspace_id, http2, disable_keep_alive, max_idle_conns, dns_cache, warmup_seconds, think_time_ms, think_time_max_ms, arrival_rate, validations, content_type, form_fields, protocol, protocol_config, warmup_conns, adaptive_concurrency, adaptive_target_ms, requests_per_iteration, circuit_breaker, created_at, updated_at FROM services WHERE workspace_id = ? ORDER BY id`, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -1370,4 +1393,15 @@ func (s *Storage) CountQueueForService(serviceID int64) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM queue WHERE service_id = ?`, serviceID).Scan(&n)
 	return n, err
+}
+
+// tightenPerms restricts an existing database (and its WAL/SHM files) created
+// by an older version with world-readable permissions.
+func tightenPerms(dbPath string) {
+	_ = os.Chmod(filepath.Dir(dbPath), 0o700)
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
 }

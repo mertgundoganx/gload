@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 func do(ws *WorkerServer, h http.HandlerFunc, method, body string) (*httptest.ResponseRecorder, map[string]interface{}) {
@@ -22,7 +22,7 @@ func do(ws *WorkerServer, h http.HandlerFunc, method, body string) (*httptest.Re
 }
 
 func TestWorkerStatusIdle(t *testing.T) {
-	ws := NewWorkerServer()
+	ws := NewWorkerServer("")
 	_, out := do(ws, ws.handleStatus, "GET", "")
 	if out["status"] != "idle" {
 		t.Errorf("status = %v, want idle", out["status"])
@@ -30,7 +30,7 @@ func TestWorkerStatusIdle(t *testing.T) {
 }
 
 func TestWorkerRunInvalidJSON(t *testing.T) {
-	ws := NewWorkerServer()
+	ws := NewWorkerServer("")
 	rec, _ := do(ws, ws.handleRun, "POST", "{not json")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rec.Code)
@@ -38,7 +38,7 @@ func TestWorkerRunInvalidJSON(t *testing.T) {
 }
 
 func TestWorkerStopWhenIdle(t *testing.T) {
-	ws := NewWorkerServer()
+	ws := NewWorkerServer("")
 	rec, out := do(ws, ws.handleStop, "POST", "")
 	if rec.Code != 200 || out["status"] != "stopped" {
 		t.Errorf("stop when idle = %d %v", rec.Code, out)
@@ -57,7 +57,7 @@ func TestWorkerRunLifecycle(t *testing.T) {
 	}
 	body, _ := json.Marshal(cfg)
 
-	ws := NewWorkerServer()
+	ws := NewWorkerServer("")
 	rec, out := do(ws, ws.handleRun, "POST", string(body))
 	if rec.Code != 200 || out["status"] != "started" {
 		t.Fatalf("run = %d %v", rec.Code, out)
@@ -84,4 +84,62 @@ func TestWorkerRunLifecycle(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Error("worker did not return to idle after stop")
+}
+
+func TestWorkerRequiresToken(t *testing.T) {
+	ws := NewWorkerServer("0123456789abcdef-token")
+	h := ws.Handler()
+
+	// Health stays public for probes.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/worker/health", nil))
+	if rec.Code != 200 {
+		t.Fatalf("health = %d, want 200", rec.Code)
+	}
+
+	for _, tc := range []struct {
+		name, auth string
+		want       int
+	}{
+		{"no token", "", http.StatusUnauthorized},
+		{"wrong token", "Bearer nope", http.StatusUnauthorized},
+		{"valid token", "Bearer 0123456789abcdef-token", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/worker/status", nil)
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
+func TestWorkerRejectsInvalidConfig(t *testing.T) {
+	ws := NewWorkerServer("")
+	body, _ := json.Marshal(config.Config{URL: "http://127.0.0.1:1", Concurrency: 10_000_000, Duration: time.Second, Timeout: time.Second})
+	rec, _ := do(ws, ws.handleRun, "POST", string(body))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("huge concurrency = %d, want 400", rec.Code)
+	}
+}
+
+func TestWorkerRejectsCrossOriginAndForeignHost(t *testing.T) {
+	h := NewWorkerServer("").Handler()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://127.0.0.1/worker/stop", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("cross-site POST = %d, want 403", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://attacker.example/worker/status", nil))
+	if rec.Code != http.StatusMisdirectedRequest {
+		t.Errorf("foreign Host = %d, want 421", rec.Code)
+	}
 }

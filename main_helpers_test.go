@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
 )
 
 func TestErrorRate(t *testing.T) {
@@ -18,7 +18,7 @@ func TestErrorRate(t *testing.T) {
 
 func TestFormatDuration(t *testing.T) {
 	cases := map[time.Duration]string{
-		500 * time.Millisecond: "500ms",
+		500 * time.Millisecond:  "500ms",
 		1500 * time.Millisecond: "1.5s",
 		30 * time.Second:        "30.0s",
 	}

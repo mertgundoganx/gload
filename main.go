@@ -12,22 +12,23 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/scheduler"
-	"github.com/mertgundoganx/gload/internal/server"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/internal/ui"
-	"github.com/mertgundoganx/gload/internal/worker"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/scheduler"
+	"github.com/mertgundoganx/gload/v2/internal/server"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/ui"
+	"github.com/mertgundoganx/gload/v2/internal/worker"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // Version is the release version. Release builds override it via
 // -ldflags "-X main.Version=<tag>"; this is the fallback for plain `go build`.
-var Version = "1.1.0"
+var Version = "2.0.0"
 
 func main() {
 	// Check --version before config.Parse (which calls flag.Parse internally)
@@ -81,13 +82,30 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  -r  Requests per second limit (default: 0, unlimited)\n")
 		fmt.Fprintf(os.Stderr, "  --no-ui  Disable TUI\n")
 		fmt.Fprintf(os.Stderr, "  --web    Start web UI server\n")
-		fmt.Fprintf(os.Stderr, "  --port   Web server port (default: 8080)\n")
+		fmt.Fprintf(os.Stderr, "  --worker Run as a distributed worker node\n")
+		fmt.Fprintf(os.Stderr, "  --port   Web/worker server port (default: 8080)\n")
+		fmt.Fprintf(os.Stderr, "  --bind   Listen address (default: 127.0.0.1; other addresses require GLOAD_TOKEN)\n")
+		fmt.Fprintf(os.Stderr, "  --tls-cert, --tls-key  Serve HTTPS\n")
 		os.Exit(1)
 	}
 
+	if cfg.WebMode {
+		if err := auth.CheckBind(cfg.Bind, auth.TokenFromEnv(), "GLOAD_TOKEN"); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	if cfg.WorkerMode {
-		ws := worker.NewWorkerServer()
-		if err := ws.ListenAndServe(cfg.Port); err != nil {
+		// Workers accept GLOAD_WORKER_TOKEN (falling back to GLOAD_TOKEN), the
+		// same value the controller sends them.
+		token := auth.WorkerTokenFromEnv()
+		if err := auth.CheckBind(cfg.Bind, token, "GLOAD_WORKER_TOKEN"); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		ws := worker.NewWorkerServer(token)
+		if err := ws.ListenAndServe(cfg.Bind, cfg.Port, cfg.TLSCert, cfg.TLSKey); err != nil {
 			fmt.Fprintf(os.Stderr, "Worker error: %v\n", err)
 			os.Exit(1)
 		}
@@ -114,7 +132,7 @@ func main() {
 		sched.Start()
 		defer sched.Stop()
 
-		httpServer, err := srv.CreateHTTPServer(cfg.Port)
+		httpServer, err := srv.CreateHTTPServer(cfg.Bind, cfg.Port)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -123,12 +141,11 @@ func main() {
 		srv.StartRetentionWorker()
 		srv.ResumeQueue() // resume any queue persisted from a previous run
 
-		// Set HTTP server timeouts to prevent resource exhaustion.
-		httpServer.ReadHeaderTimeout = 10 * time.Second
-		httpServer.IdleTimeout = 120 * time.Second
-
-		// Graceful shutdown
+		// Graceful shutdown. ListenAndServe returns as soon as Shutdown
+		// starts, so main waits on shutdownDone before closing the database.
+		shutdownDone := make(chan struct{})
 		go func() {
+			defer close(shutdownDone)
 			sigCh := make(chan os.Signal, 1)
 			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 			sig := <-sigCh
@@ -144,11 +161,12 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			// 1. Stop accepting new scheduled tests.
+			// 1. Stop accepting new tests (manual, queued, scheduled).
 			sched.Stop()
-			logger.Info("scheduler stopped")
+			srv.BeginShutdown()
+			logger.Info("scheduler stopped, no new tests accepted")
 
-			// 2. Wait for running tests to complete (or timeout).
+			// 2. Wait for running tests to complete and save (or timeout).
 			srv.WaitForTests(ctx)
 
 			// 3. Shutdown HTTP server (drains active connections).
@@ -159,12 +177,22 @@ func main() {
 			}
 		}()
 
-		logger.Info("gload web server started", logger.Fields("port", cfg.Port, "version", Version))
+		scheme := "http"
+		if cfg.TLSCert != "" {
+			scheme = "https"
+		}
+		logger.Info("gload web server started", logger.Fields("url", scheme+"://"+httpServer.Addr, "version", Version, "auth", auth.TokenFromEnv() != ""))
 
-		if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+		if cfg.TLSCert != "" {
+			err = httpServer.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
+		} else {
+			err = httpServer.ListenAndServe()
+		}
+		if err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
+		<-shutdownDone
 		logger.Info("shutdown complete")
 		return
 	}
@@ -173,6 +201,10 @@ func main() {
 	defer cancel()
 
 	r := runner.New(cfg)
+	if err := r.InitErr(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
 
 	go r.Run(ctx)
 
@@ -196,7 +228,11 @@ func main() {
 
 		// CI mode: exit 1 if error rate > 10% (basic threshold)
 		snap := r.Metrics.Snapshot()
-		if snap.TotalReqs > 0 {
+		if snap.TotalReqs == 0 {
+			fmt.Fprintf(os.Stderr, "\nTest FAILED: no requests were completed\n")
+			os.Exit(1)
+		}
+		{
 			errRate := float64(snap.Errors) / float64(snap.TotalReqs) * 100
 			if errRate > 10 {
 				fmt.Fprintf(os.Stderr, "\nTest FAILED: error rate %.1f%% exceeds 10%% threshold\n", errRate)
@@ -207,7 +243,7 @@ func main() {
 	}
 
 	m := ui.NewModel(cfg, r, cancel)
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

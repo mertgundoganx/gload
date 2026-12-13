@@ -2,6 +2,17 @@
 // gload — Frontend Application
 // ============================================
 
+// Read a JSON array persisted in localStorage; a corrupted or non-array value
+// falls back to the default instead of leaving the app unable to start.
+function loadStoredArray(key, fallback) {
+    try {
+        const v = JSON.parse(localStorage.getItem(key) || 'null');
+        return Array.isArray(v) ? v : fallback;
+    } catch (_) {
+        return fallback;
+    }
+}
+
 const state = {
     services: [],
     testResults: null,
@@ -17,13 +28,13 @@ const state = {
     searchQuery: '',
     viewMode: localStorage.getItem('gload_view_mode') || 'grid',
     sortBy: localStorage.getItem('gload_sort_by') || 'manual',
-    pinned: JSON.parse(localStorage.getItem('gload_pinned') || '[]'),
+    pinned: loadStoredArray('gload_pinned', []),
     collapsedGroups: {},
     liveTimeSeries: [],
     schedules: [],
     patterns: null,
-    widgetOrder: JSON.parse(localStorage.getItem('gload_widget_order') || 'null') || ['stats', 'health', 'queue', 'recent', 'services'],
-    hiddenWidgets: JSON.parse(localStorage.getItem('gload_hidden_widgets') || '[]'),
+    widgetOrder: loadStoredArray('gload_widget_order', ['stats', 'health', 'queue', 'recent', 'services']),
+    hiddenWidgets: loadStoredArray('gload_hidden_widgets', []),
     historySort: { column: 'created_at', direction: 'desc' },
     dashboardPage: 1,
     historyPage: 1,
@@ -300,6 +311,11 @@ function getRoute() {
     return { page: 'dashboard' };
 }
 
+// Incremented on every navigation; an async render whose token is no longer
+// current must not paint (a slower, older route would overwrite the new one).
+let navSeq = 0;
+function isCurrentNav(token) { return token === navSeq; }
+
 async function router() {
     // Unsaved changes guard (uses the app's modal instead of native confirm).
     if (formDirty) {
@@ -320,6 +336,7 @@ async function router() {
 
     const route = getRoute();
     state.currentRoute = route;
+    const nav = ++navSeq;
 
     // Reset pagination and bulk mode when navigating
     state.dashboardPage = 1;
@@ -349,6 +366,7 @@ async function router() {
     if (workspacesLink) workspacesLink.classList.toggle('active', route.page === 'workspaces');
 
     await refreshServices();
+    if (!isCurrentNav(nav)) return;
     const app = document.getElementById('app');
 
     switch (route.page) {
@@ -362,6 +380,7 @@ async function router() {
             state.loadMode = 'simple';
             if (!state.settings || !state.settings.default_concurrency) {
                 try { state.settings = (await api('/api/settings')) || {}; } catch(_) {}
+                if (!isCurrentNav(nav)) return;
             }
             app.innerHTML = wrap(renderForm(null)); setupFormTracking(); populateFormWorkspaces();
             state.pendingProtocol = null; // consume after the form has rendered
@@ -371,7 +390,7 @@ async function router() {
             const editSvc = state.services.find(s => s.id == route.id);
             // Auto-detect load mode from existing config
             if (editSvc && editSvc.arrival_rate > 0) state.loadMode = 'realistic';
-            else if (editSvc && (editSvc.warmup_conns > 0 || editSvc.adaptive_concurrency || editSvc.requests_per_iteration > 1)) state.loadMode = 'expert';
+            else if (editSvc && (editSvc.warmup_conns > 0 || editSvc.adaptive_concurrency || editSvc.circuit_breaker || editSvc.requests_per_iteration > 1)) state.loadMode = 'expert';
             else state.loadMode = 'simple';
             app.innerHTML = wrap(renderForm(editSvc || null));
             switchLoadMode(state.loadMode);
@@ -384,9 +403,7 @@ async function router() {
             if (svc && svc.is_running) { navigate(`/services/${route.id}/run`); return; }
             app.innerHTML = wrap(detailSkeleton(svc)); // show immediately while data loads
             const html = await renderServiceDetail(route.id);
-            if (state.currentRoute && state.currentRoute.page === 'service' && state.currentRoute.id == route.id) {
-                app.innerHTML = wrap(html);
-            }
+            if (isCurrentNav(nav)) app.innerHTML = wrap(html);
             break;
         }
         case 'running':
@@ -398,22 +415,22 @@ async function router() {
             initCapacityView(route.id);
             break;
         case 'settings':
-            app.innerHTML = wrap(await renderSettingsPage());
+            { const html = await renderSettingsPage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         case 'queue':
-            app.innerHTML = wrap(await renderQueuePage());
+            { const html = await renderQueuePage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         case 'schedules':
-            app.innerHTML = wrap(await renderSchedulesPage());
+            { const html = await renderSchedulesPage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         case 'compare':
-            app.innerHTML = wrap(await renderComparePage());
+            { const html = await renderComparePage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         case 'plugins':
-            app.innerHTML = wrap(await renderPluginsPage());
+            { const html = await renderPluginsPage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         case 'workspaces':
-            app.innerHTML = wrap(await renderWorkspacesPage());
+            { const html = await renderWorkspacesPage(); if (!isCurrentNav(nav)) return; app.innerHTML = wrap(html); }
             break;
         default: {
             app.innerHTML = wrap(renderDashboard());
@@ -434,6 +451,11 @@ async function api(path, opts = {}) {
     const res = await fetch(path, {
         headers: { 'Content-Type': 'application/json', ...opts.headers }, ...opts,
     });
+    if (res.status === 401) {
+        // Session expired or token rotated: the server requires a fresh login.
+        window.location.href = '/login';
+        throw new Error('Authentication required');
+    }
     if (!res.ok) throw new Error((await res.text()) || res.statusText);
     if (res.status === 204) return null;
     const text = await res.text();
@@ -489,7 +511,7 @@ function fmtDuration(ms) {
 function methodBadge(method, size) {
     const c = METHOD_COLORS[method] || 'var(--text-muted)';
     const cls = size === 'lg' ? 'px-2.5 py-0.5 text-xs' : 'px-1.5 py-0.5 text-[10px]';
-    return `<span class="badge ${cls}" style="background:${c}18;color:${c};">${method}</span>`;
+    return `<span class="badge ${cls}" style="background:${c}18;color:${c};">${esc(method)}</span>`;
 }
 
 function statusCodeColor(code) {
@@ -507,7 +529,16 @@ function statusCodeLabel(code) {
     return String(c);
 }
 
-function esc(str) { if (str == null) return ''; const d = document.createElement('div'); d.textContent = String(str); return d.innerHTML; }
+// HTML-escape for both text and quoted-attribute contexts (quotes included,
+// otherwise a value containing " or ' breaks out of value="..." / title="...").
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' };
+function esc(str) { if (str == null) return ''; return String(str).replace(/[&<>"'`]/g, ch => ESC_MAP[ch]); }
+
+// A string argument for an inline handler, e.g. onclick="fn(${jsArg(x)})".
+// HTML-escaping alone is not enough there: the browser decodes &#39; back to '
+// before running the handler. JSON.stringify makes a safe JS string literal,
+// and esc() then makes it safe inside the double-quoted attribute.
+function jsArg(str) { return esc(JSON.stringify(str == null ? '' : String(str))); }
 
 // ---- cURL Parser ----
 
@@ -817,7 +848,7 @@ async function showTemplates() {
         </div>
         <div class="grid grid-cols-2 gap-3">
             ${templates.map(t => `
-            <div class="p-3 rounded-lg cursor-pointer hover:bg-slate-700/30 transition-colors" style="border:1px solid rgba(71,85,105,0.2);" onclick="applyTemplate('${esc(t.id)}')">
+            <div class="p-3 rounded-lg cursor-pointer hover:bg-slate-700/30 transition-colors" style="border:1px solid rgba(71,85,105,0.2);" onclick="applyTemplate(${jsArg(t.id)})">
                 <div class="flex items-center gap-2 mb-1">
                     <span class="text-xs font-bold px-1.5 py-0.5 rounded" style="background:rgba(6,182,212,0.15);color:#06b6d4;">${esc(t.category)}</span>
                     <span class="text-sm font-semibold" style="color:var(--text);">${esc(t.name)}</span>
@@ -892,11 +923,14 @@ async function bulkDelete() {
     if (!confirmed) return;
 
     try {
-        await api('/api/services/bulk-delete', {
+        const res = await api('/api/services/bulk-delete', {
             method: 'POST',
             body: JSON.stringify({ ids: state.bulkSelected.map(Number) })
         });
-        toast(count + ' service(s) deleted.', 'success');
+        const deleted = res && typeof res.deleted === 'number' ? res.deleted : count;
+        const skipped = (res && res.skipped) || 0;
+        if (skipped) toast(`${deleted} service(s) deleted, ${skipped} skipped (test running).`, 'info');
+        else toast(deleted + ' service(s) deleted.', 'success');
         state.bulkMode = false;
         state.bulkSelected = [];
         router();
@@ -924,7 +958,8 @@ function bulkExport() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = 'gload-services-export.json'; a.click();
-    URL.revokeObjectURL(url);
+    // Revoking synchronously can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast(selected.length + ' service(s) exported.', 'success');
 }
 
@@ -1087,6 +1122,9 @@ function cronToHuman(expr) {
 // ---- Dashboard ----
 
 function renderDashboardContent() {
+    // Callers such as run/stop handlers are shared with other pages (e.g. the
+    // Schedules "Run now" button); never paint the dashboard over them.
+    if (!state.currentRoute || state.currentRoute.page !== 'dashboard') return;
     const app = document.getElementById('app');
     const searchInput = app.querySelector('input[placeholder="Search services..."]');
     const hadFocus = searchInput && document.activeElement === searchInput;
@@ -1255,7 +1293,7 @@ function renderDashboard() {
             const collapsed = state.collapsedGroups[g] || false;
             return `
             <div class="mb-6">
-                <button onclick="state.collapsedGroups['${esc(g)}']=!state.collapsedGroups['${esc(g)}'];router();"
+                <button onclick="state.collapsedGroups[${jsArg(g)}]=!state.collapsedGroups[${jsArg(g)}];router();"
                         aria-label="${collapsed ? 'Expand' : 'Collapse'} ${esc(label)} group" aria-expanded="${!collapsed}"
                         class="flex items-center gap-2 mb-3 cursor-pointer" style="background:none;border:none;padding:0;">
                     ${collapsed ? svgIcon('collapseRight') : svgIcon('collapseDown')}
@@ -2175,7 +2213,7 @@ async function renderServiceDetail(id) {
                 ${profiles.map((p, i) => `
                     <button onclick="handleRunProfile('${id}',${i});toggleProfileDropdown();" class="w-full text-left px-4 py-2.5 text-sm hover:bg-slate-700/40 transition-colors" style="color:var(--text);">
                         Run ${esc(p.name)}
-                        <span class="block text-[10px] mt-0.5" style="color:var(--text-subtle);">${p.concurrency}c / ${p.duration} / ${p.rps ? p.rps + ' rps' : 'unlimited'}</span>
+                        <span class="block text-[10px] mt-0.5" style="color:var(--text-subtle);">${esc(p.concurrency)}c / ${esc(p.duration)} / ${p.rps ? esc(p.rps) + ' rps' : 'unlimited'}</span>
                     </button>`).join('')}
             </div>
         </div>` : '';
@@ -3060,6 +3098,15 @@ function renderForm(svc) {
                         </div>
                     </div>
 
+                    <h4 class="text-xs font-semibold mb-3" style="color:var(--text-muted);">Circuit breaker <span class="text-[10px]" style="color:var(--text-faint);">(off by default)</span></h4>
+                    <div class="flex items-start gap-3 mb-4">
+                        <label class="toggle-switch toggle-sm">
+                            <input type="checkbox" name="circuit_breaker" ${s.circuit_breaker ? 'checked' : ''}>
+                            <span class="toggle-slider"></span>
+                        </label>
+                        <span class="text-xs" style="color:var(--text-muted);">Pause sending after 10 consecutive failures, then let one probe request through every 3 s. Protects a struggling target, but measured error rates will be lower than what users would see.</span>
+                    </div>
+
                     <h4 class="text-xs font-semibold mb-3" style="color:var(--text-muted);">Connection</h4>
                     <div class="grid grid-cols-4 gap-4">
                         <div>
@@ -3454,7 +3501,7 @@ function stepCard(step, index, collapsed) {
             <div class="flex items-center gap-2">
                 <span class="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded" style="background:rgba(6,182,212,0.15);color:#06b6d4;">Step ${index + 1}</span>
                 <span class="text-sm font-medium step-card-title" style="color:var(--text);">${esc(s.name || 'Untitled Step')}</span>
-                <span class="text-[10px] font-mono" style="color:var(--text-subtle);">${s.method} ${esc(s.url || '')}</span>
+                <span class="text-[10px] font-mono" style="color:var(--text-subtle);">${esc(s.method)} ${esc(s.url || '')}</span>
             </div>
             <div class="flex items-center gap-2">
                 <button onclick="event.stopPropagation();removeStep(this)" class="btn btn-icon btn-ghost btn-sm" style="padding:0.3rem;">${svgIcon('minus')}</button>
@@ -3638,7 +3685,7 @@ function renderChainVisualization(steps) {
     const stepsHtml = steps.map((step, i) => {
         const extractors = step.extractors || [];
         const extractsStr = extractors.length > 0
-            ? `<span class="text-[10px]" style="color:var(--accent-text);">extracts: ${extractors.map(e => e.name).join(', ')}</span>`
+            ? `<span class="text-[10px]" style="color:var(--accent-text);">extracts: ${esc(extractors.map(e => e.name).join(', '))}</span>`
             : '';
 
         // Find variables used in this step (pattern: {{varname}})
@@ -4288,6 +4335,20 @@ function setStyle(id, p, v) { const e = document.getElementById(id); if (e) e.st
 
 // ---- SSE ----
 
+// Coalesces live-metric DOM updates into one per animation frame, and none
+// while the tab is hidden; only the newest snapshot is drawn.
+let pendingLiveMetrics = null;
+function scheduleLiveRender(m) {
+    const first = pendingLiveMetrics === null;
+    pendingLiveMetrics = m;
+    if (!first) return;
+    requestAnimationFrame(() => {
+        const latest = pendingLiveMetrics;
+        pendingLiveMetrics = null;
+        if (latest && document.getElementById('live-progress')) updateLiveMetrics(latest);
+    });
+}
+
 function startStream(id) {
     if (state.eventSource) state.eventSource.close();
     const es = new EventSource(`/api/services/${id}/stream`);
@@ -4312,7 +4373,7 @@ function startStream(id) {
                 if (ts.length > 3600) ts = ts.slice(ts.length - 3600);
                 state.liveTimeSeries = ts;
             }
-            if (document.getElementById('live-progress')) updateLiveMetrics(m);
+            scheduleLiveRender(m);
         } catch (err) { console.error('SSE parse:', err); }
     });
 
@@ -4418,6 +4479,10 @@ function renderCapacityView(id) {
 // Decide what to show in the hub: live probing if one is running, else history.
 async function initCapacityView(id) {
     try { await refreshServices(); } catch (_) {}
+    // The user may have navigated away while services loaded; opening a stream
+    // now would orphan it (or replace another view's live stream).
+    const r = state.currentRoute;
+    if (!r || r.page !== 'capacity' || r.id != id) return;
     const svc = state.services.find(s => s.id == id);
     if (svc && svc.is_running) showCapacityLive(id);
     else renderCapacityRuns(id);
@@ -4735,6 +4800,13 @@ async function handleSendTestNotification(btn) {
     btn?.classList.remove('loading');
 }
 
+// Maps a worker status from the server to a label and colour.
+function workerStatusInfo(status) {
+    if (status === 'healthy') return { ok: true, label: 'Healthy', color: 'var(--success-text)' };
+    if (status === 'unauthorized') return { ok: false, label: 'Token rejected (check GLOAD_WORKER_TOKEN)', color: 'var(--warning-text, #f59e0b)' };
+    return { ok: false, label: 'Unreachable', color: 'var(--danger-text)' };
+}
+
 async function handleTestWorkers(btn) {
     const urls = document.querySelector('[name="worker_urls"]')?.value?.trim() || '';
     const out = document.getElementById('worker-test-results');
@@ -4743,9 +4815,8 @@ async function handleTestWorkers(btn) {
     try {
         const res = await api('/api/workers/test', { method: 'POST', body: JSON.stringify({ urls }) });
         if (out) out.innerHTML = (res || []).map(w => {
-            const ok = w.status === 'healthy';
-            const color = ok ? 'var(--success-text)' : 'var(--danger-text)';
-            return `<div class="flex items-center justify-between text-xs py-1"><span class="font-mono" style="color:var(--text-muted);">${esc(w.url)}</span><span style="color:${color};">${ok ? '✓ reachable' : '✗ unreachable'}</span></div>`;
+            const st = workerStatusInfo(w.status);
+            return `<div class="flex items-center justify-between text-xs py-1"><span class="font-mono" style="color:var(--text-muted);">${esc(w.url)}</span><span style="color:${st.color};">${st.ok ? '✓' : '✗'} ${st.label}</span></div>`;
         }).join('');
     } catch (err) {
         if (out) out.innerHTML = `<span class="text-[11px]" style="color:var(--danger-text);">${esc(err.message)}</span>`;
@@ -4781,7 +4852,19 @@ function clearSecretField(name, btn) {
 }
 
 async function renderSettingsPage() {
-    try { state.settings = (await api('/api/settings')) || {}; } catch (_) { state.settings = {}; }
+    try { state.settings = (await api('/api/settings')) || {}; }
+    catch (err) {
+        // Rendering the form with defaults here would let a save overwrite the
+        // real settings with them.
+        state.settings = null;
+        return `
+        ${breadcrumb({ label: 'Dashboard', href: '#/' }, { label: 'Settings' })}
+        <div class="card p-6 max-w-2xl">
+            <h2 class="text-lg font-bold mb-2" style="color:var(--text);">Settings could not be loaded</h2>
+            <p class="text-sm mb-4" style="color:var(--text-muted);">${esc(err.message)}</p>
+            <button onclick="router()" class="btn btn-secondary btn-sm">Retry</button>
+        </div>`;
+    }
     const s = state.settings;
 
     // Fetch version info
@@ -4800,11 +4883,11 @@ async function renderSettingsPage() {
             <h3 class="text-lg font-bold mt-8 mb-4" style="color:var(--text);">Distributed Workers</h3>
             <div class="card p-6">
                 <div class="space-y-3">
-                    ${workers.map(w => `
+                    ${workers.map(w => { const st = workerStatusInfo(w.status); return `
                     <div class="flex items-center justify-between py-2 border-b border-slate-700/20">
-                        <span class="text-sm font-mono" style="color:var(--text);">${esc(w.url || w)}</span>
-                        <span class="text-xs px-2 py-0.5 rounded-full" style="background:${w.healthy ? 'rgba(16,185,129,0.15);color:#10b981' : 'rgba(239,68,68,0.15);color:#ef4444'};">${w.healthy ? 'Healthy' : 'Unreachable'}</span>
-                    </div>`).join('')}
+                        <span class="text-sm font-mono" style="color:var(--text);">${esc(w.url)}</span>
+                        <span class="text-xs px-2 py-0.5 rounded-full" style="background:${st.ok ? 'rgba(16,185,129,0.15)' : 'rgba(239,68,68,0.15)'};color:${st.color};">${st.label}</span>
+                    </div>`; }).join('')}
                 </div>
                 <p class="text-[11px] mt-3" style="color:var(--text-faint);">Configure workers in Settings: worker_urls (comma-separated)</p>
             </div>`;
@@ -5054,7 +5137,7 @@ async function renderSchedulesPage() {
             <td class="py-3 px-4 text-right">
                 <div class="flex items-center justify-end gap-1">
                     <button onclick="handleRunSchedule('${s.service_id}')" class="btn btn-icon btn-ghost btn-sm" style="padding:0.35rem;color:#10b981;" title="Run now" aria-label="Run now">${svgIcon('play')}</button>
-                    <button onclick="startEditSchedule('${s.id}','${s.service_id}','${esc(s.cron_expr)}')" class="btn btn-icon btn-ghost btn-sm" style="padding:0.35rem;" title="Edit schedule" aria-label="Edit schedule">${svgIcon('edit')}</button>
+                    <button onclick="startEditSchedule(${jsArg(s.id)},${jsArg(s.service_id)},${jsArg(s.cron_expr)})" class="btn btn-icon btn-ghost btn-sm" style="padding:0.35rem;" title="Edit schedule" aria-label="Edit schedule">${svgIcon('edit')}</button>
                     <button onclick="handleDeleteSchedule('${s.id}')" class="btn btn-icon btn-ghost btn-sm" style="padding:0.35rem;color:#ef4444;" title="Delete schedule" aria-label="Delete schedule">${svgIcon('trash')}</button>
                 </div>
             </td>
@@ -5278,6 +5361,7 @@ async function handleSaveService() {
         })(),
         warmup_conns: parseInt(form.querySelector('[name="warmup_conns"]')?.value, 10) || 0,
         adaptive_concurrency: form.querySelector('[name="adaptive_concurrency"]')?.checked ? 1 : 0,
+        circuit_breaker: form.querySelector('[name="circuit_breaker"]')?.checked ? 1 : 0,
         adaptive_target_ms: parseFloat(form.querySelector('[name="adaptive_target_ms"]')?.value) || 500,
         requests_per_iteration: parseInt(form.querySelector('[name="requests_per_iteration"]')?.value, 10) || 1,
         http2: form.querySelector('[name="http2"]')?.checked ? 1 : 0,
@@ -5396,10 +5480,17 @@ function toggleMoreActions() {
 
 async function handleRunDistributed(id) {
     try {
-        await api(`/api/services/${id}/run-distributed`, { method: 'POST' });
-        toast('Distributed test started.', 'success');
+        const res = await api(`/api/services/${id}/run-distributed`, { method: 'POST' });
+        const started = (res && res.started) || [];
+        const failed = (res && res.failed) || [];
+        if (!started.length) { toast('No worker started the test. Check worker status in Settings.', 'error'); return; }
+        toast(`Distributed test started on ${started.length} worker(s)` + (failed.length ? `, ${failed.length} unavailable.` : '.'), failed.length ? 'info' : 'success');
         navigate(`/services/${id}/run`);
-    } catch (err) { toast('Failed: ' + err.message, 'error'); }
+    } catch (err) {
+        let msg = err.message;
+        try { const j = JSON.parse(msg); if (j && j.error) msg = j.error; } catch (_) {}
+        toast('Failed: ' + msg, 'error');
+    }
 }
 
 async function handleGitHubComment(id) {
@@ -5540,18 +5631,23 @@ async function handleAddToQueue(serviceId) {
 }
 
 // Poll the dashboard while any test is running so cards show live progress.
+// Uses a setTimeout chain, not setInterval, so a slow response never stacks
+// overlapping requests.
 let livePollTimer = null;
 function startLivePolling() {
     if (livePollTimer) return;
-    livePollTimer = setInterval(async () => {
+    const tick = async () => {
         if (!state.currentRoute || state.currentRoute.page !== 'dashboard') { stopLivePolling(); return; }
         try { await refreshServices(); } catch (_) {}
+        if (!livePollTimer) return; // stopped while the request was in flight
         renderDashboardContent();
-        if (!state.services.some(s => s.is_running)) stopLivePolling();
-    }, 1500);
+        if (!state.services.some(s => s.is_running)) { stopLivePolling(); return; }
+        livePollTimer = setTimeout(tick, 1500);
+    };
+    livePollTimer = setTimeout(tick, 1500);
 }
 function stopLivePolling() {
-    if (livePollTimer) { clearInterval(livePollTimer); livePollTimer = null; }
+    if (livePollTimer) { clearTimeout(livePollTimer); livePollTimer = null; }
 }
 
 async function handleStopService(serviceId) {
@@ -5627,16 +5723,19 @@ function renderQueueContent() {
 let queuePollTimer = null;
 function startQueuePolling() {
     if (queuePollTimer) return;
-    queuePollTimer = setInterval(async () => {
+    const tick = async () => {
         if (!state.currentRoute || state.currentRoute.page !== 'queue') { stopQueuePolling(); return; }
         await refreshQueue();
+        if (!queuePollTimer) return;
         renderQueueContent();
         const q = state.queue || {};
-        if (!q.running && (!q.items || q.items.length === 0)) stopQueuePolling();
-    }, 2000);
+        if (!q.running && (!q.items || q.items.length === 0)) { stopQueuePolling(); return; }
+        queuePollTimer = setTimeout(tick, 2000);
+    };
+    queuePollTimer = setTimeout(tick, 2000);
 }
 function stopQueuePolling() {
-    if (queuePollTimer) { clearInterval(queuePollTimer); queuePollTimer = null; }
+    if (queuePollTimer) { clearTimeout(queuePollTimer); queuePollTimer = null; }
 }
 
 // ---- Schedule Handlers ----
@@ -6056,7 +6155,7 @@ async function togglePatternPanel(serviceId) {
                         ${p.stages.map(s => `<div class="text-[9px] px-1.5 py-0.5 rounded" style="background:rgba(71,85,105,0.3);color:var(--text-muted);">${s.target || 0}u / ${s.duration || '?'}</div>`).join('<span style="color:var(--text-faint);">\u2192</span>')}
                     </div>` : ''}
                 </div>
-                <button onclick="handleRunPattern('${serviceId}','${esc(p.name)}')" class="btn btn-sm" style="background:rgba(124,58,237,0.15);color:var(--accent-text);border:1px solid rgba(124,58,237,0.3);">
+                <button onclick="handleRunPattern(${jsArg(serviceId)},${jsArg(p.name)})" class="btn btn-sm" style="background:rgba(124,58,237,0.15);color:var(--accent-text);border:1px solid rgba(124,58,237,0.3);">
                     ${svgIcon('play')} <span>Run</span>
                 </button>
             </div>
@@ -6589,77 +6688,19 @@ document.addEventListener('keydown', function(e) {
     cards[next].scrollIntoView({ block: 'nearest' });
 });
 
-document.addEventListener('keydown', function(e) {
-    // Don't trigger shortcuts when typing in inputs
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-    switch(e.key) {
-        case 'n': case 'N':
-            e.preventDefault();
-            navigate('/services/new');
-            break;
-        case '/':
-            e.preventDefault();
-            const searchInput = document.querySelector('input[placeholder="Search services..."]');
-            if (searchInput) { searchInput.focus(); }
-            else { navigate('/'); }
-            break;
-        case 'd': case 'D':
-            e.preventDefault();
-            navigate('/');
-            break;
-        case 'q': case 'Q':
-            e.preventDefault();
-            navigate('/queue');
-            break;
-        case 's': case 'S':
-            e.preventDefault();
-            navigate('/settings');
-            break;
-        case '?':
-            e.preventDefault();
-            showShortcutsHelp();
-            break;
-        case 'Escape':
-            // Close any open modal
-            const modal = document.querySelector('.modal-overlay');
-            if (modal) modal.remove();
-            break;
-    }
-});
-
-function showShortcutsHelp() {
-    const container = document.getElementById('modal-container');
-    container.innerHTML = `
-    <div class="modal-overlay" onclick="this.remove()">
-        <div class="modal-box" onclick="event.stopPropagation()" style="max-width:360px;">
-            <h3 class="text-lg font-semibold mb-4" style="color:var(--text);">Keyboard Shortcuts</h3>
-            <div class="space-y-2 text-sm">
-                ${[
-                    ['N', 'New Service'],
-                    ['D', 'Dashboard'],
-                    ['/', 'Search'],
-                    ['Q', 'Queue'],
-                    ['S', 'Settings'],
-                    ['Esc', 'Close modal'],
-                    ['?', 'This help'],
-                ].map(([key, desc]) => `
-                    <div class="flex items-center justify-between py-1">
-                        <span style="color:var(--text-muted);">${desc}</span>
-                        <kbd class="px-2 py-0.5 rounded text-xs font-mono" style="background:rgba(71,85,105,0.3);color:var(--text);">${key}</kbd>
-                    </div>
-                `).join('')}
-            </div>
-            <button onclick="this.closest('.modal-overlay').remove()" class="btn btn-ghost btn-sm mt-4 w-full">Close</button>
-        </div>
-    </div>`;
-}
-
 // ---- Init ----
+
+// Shows the sign-out button when the server has token auth enabled.
+async function setupAuthControls() {
+    try {
+        const v = await api('/api/version');
+        if (v && v.auth) document.querySelectorAll('.logout-form').forEach(f => { f.style.display = ''; });
+    } catch (_) {}
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
     updateThemeIcon();
+    setupAuthControls();
     await router();
     setupCompareCheckboxListeners();
     connectBroadcast();
@@ -6682,7 +6723,10 @@ function notifyTestComplete(serviceId) {
     // Play notification sound
     playNotificationSound(m.status === 'fail');
 
-    // Browser notification (if permitted)
+    // Browser notification (if permitted). Some browsers (e.g. iOS Safari
+    // tabs) have no Notification API at all; touching it would throw and
+    // abort the caller's navigation.
+    if (typeof Notification === 'undefined') return;
     if (Notification.permission === 'granted') {
         const n = new Notification(`gload: ${name} ${status}`, {
             body: `RPS: ${rps} | Latency: ${fmtLatency(m.avg_latency_ms)} | Errors: ${fmt(m.errors || 0)}`,
@@ -6700,6 +6744,9 @@ function playNotificationSound(isFail) {
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
+        // Release the audio device once the beep ends; browsers cap the
+        // number of live AudioContexts.
+        osc.onended = () => { ctx.close().catch(() => {}); };
         osc.connect(gain);
         gain.connect(ctx.destination);
         gain.gain.value = 0.15;
@@ -6811,8 +6858,11 @@ document.addEventListener('keydown', function(e) {
             showShortcutsModal();
             break;
         case 'Escape':
-            // Close modal if open, otherwise go back.
-            if (document.getElementById('modal-overlay')) {
+            // Close modal if open, otherwise go back. A confirm dialog is
+            // cancelled through its button so the awaiting promise resolves.
+            if (document.getElementById('modal-cancel')) {
+                document.getElementById('modal-cancel').click();
+            } else if (document.querySelector('#modal-container .modal-overlay')) {
                 document.getElementById('modal-container').innerHTML = '';
             } else if (document.getElementById('shortcuts-modal')) {
                 document.getElementById('shortcuts-modal').remove();
@@ -7026,7 +7076,7 @@ async function renderPluginsPage() {
                         <span class="text-sm font-semibold" style="color:var(--text);">${esc(info.label)}</span>
                         <span class="text-[10px] font-mono px-1.5 py-0.5 rounded" style="background:var(--surface-2);color:var(--text-subtle);">${esc(p)}</span>
                     </div>
-                    <button onclick="newServiceWithProtocol('${esc(p)}')" class="text-xs font-medium" style="color:var(--accent-text);background:none;border:none;cursor:pointer;white-space:nowrap;">Use in new service →</button>
+                    <button onclick="newServiceWithProtocol(${jsArg(p)})" class="text-xs font-medium" style="color:var(--accent-text);background:none;border:none;cursor:pointer;white-space:nowrap;">Use in new service →</button>
                 </div>
                 <p class="text-xs mb-2" style="color:var(--text-muted);">${esc(info.desc)}</p>
                 ${info.config ? `<div class="text-[11px]" style="color:var(--text-faint);">Config keys: <span class="font-mono" style="color:var(--text-subtle);">${esc(info.config)}</span></div>` : ''}

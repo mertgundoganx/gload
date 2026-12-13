@@ -1,4 +1,19 @@
+# Only Go sources, go.mod/go.sum and web/ are needed to build the image.
+# Excluding the rest keeps the build context small and avoids cache busts
+# on doc/CI-only changes.
 .git
+.github
+.dockerignore
+Dockerfile
+docker-compose*.yml
+docs
+monitoring
+scripts
+grafana-dashboard.json
+*.md
 *.db
+*.out
+coverage.*
 gload
+gload-*
 vendor

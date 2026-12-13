@@ -3,9 +3,11 @@ package notifier
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -28,14 +30,13 @@ func SendWebhook(url string, result TestResult) error {
 	body, _ := json.Marshal(result)
 	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	defer resp.Body.Close()
 
@@ -78,14 +79,13 @@ func SendSlack(webhookURL string, result TestResult) error {
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest("POST", webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	defer resp.Body.Close()
 
@@ -129,14 +129,13 @@ func SendTeams(webhookURL string, result TestResult) error {
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest("POST", webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	defer resp.Body.Close()
 
@@ -178,14 +177,13 @@ func SendDiscord(webhookURL string, result TestResult) error {
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest("POST", webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return redactURL(err)
 	}
 	defer resp.Body.Close()
 
@@ -217,4 +215,18 @@ func Notify(webhookURL, slackURL, teamsURL, discordURL string, result TestResult
 			log.Printf("discord notification failed: %v", err)
 		}
 	}
+}
+
+// httpClient is shared by all webhook senders (connection reuse).
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// redactURL strips the request URL from an error. Webhook URLs embed their
+// secret (e.g. Slack's /services/T…/B…/<token>), and a *url.Error prints the
+// full URL, which would leak it into API responses and logs.
+func redactURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s request failed: %w", ue.Op, ue.Err)
+	}
+	return err
 }

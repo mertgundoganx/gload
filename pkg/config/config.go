@@ -3,6 +3,7 @@ package config
 import (
 	"flag"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -55,8 +56,8 @@ type Step struct {
 	Headers     map[string]string `json:"headers"`
 	Body        string            `json:"body"`
 	Extractors  []Extractor       `json:"extractors"`  // extract values from response for chaining
-	Weight      int               `json:"weight"`       // relative weight for random selection (0 = always execute in sequence)
-	Validations []Validation      `json:"validations"`  // response validations for this step
+	Weight      int               `json:"weight"`      // relative weight for random selection (0 = always execute in sequence)
+	Validations []Validation      `json:"validations"` // response validations for this step
 }
 
 type Config struct {
@@ -73,12 +74,15 @@ type Config struct {
 	NoUI        bool
 	WebMode     bool
 	Port        int
-	Steps       []Step                 // if non-empty, run as scenario (sequential steps per iteration)
-	DataSource  []map[string]string    `json:"-"` // populated at runtime from service config
-	Assertions  []Assertion            // assertions to evaluate after test completes
-	CookieJar   bool                   // enable per-worker cookie jar for session persistence
-	WorkerMode  bool                   // run as a distributed worker
-	Workers     []string               // worker URLs for distributed testing
+	Bind        string              `json:"-"` // listen address for --web / --worker (default 127.0.0.1)
+	TLSCert     string              `json:"-"` // serve HTTPS with this certificate (--tls-cert)
+	TLSKey      string              `json:"-"` // and this private key (--tls-key)
+	Steps       []Step              // if non-empty, run as scenario (sequential steps per iteration)
+	DataSource  []map[string]string `json:"-"` // populated at runtime from service config
+	Assertions  []Assertion         // assertions to evaluate after test completes
+	CookieJar   bool                // enable per-worker cookie jar for session persistence
+	WorkerMode  bool                // run as a distributed worker
+	Workers     []string            // worker URLs for distributed testing
 
 	// Think time / pacing
 	ThinkTime    time.Duration `json:"think_time"`     // fixed delay between requests (0 = none)
@@ -102,11 +106,11 @@ type Config struct {
 	ProtocolConfig map[string]string `json:"protocol_config"` // plugin-specific config
 
 	// Transport tuning
-	HTTP2              bool `json:"http2"`                  // enable HTTP/2 (default true for HTTPS)
-	DisableKeepAlive   bool `json:"disable_keep_alive"`     // disable keep-alive
-	MaxIdleConns       int  `json:"max_idle_conns"`         // max idle connections (default 100)
-	MaxIdleConnsPerHost int `json:"max_idle_conns_per_host"` // per-host (default = concurrency)
-	DNSCacheEnabled    bool `json:"dns_cache"`              // enable DNS caching
+	HTTP2               bool `json:"http2"`                   // enable HTTP/2 (default true for HTTPS)
+	DisableKeepAlive    bool `json:"disable_keep_alive"`      // disable keep-alive
+	MaxIdleConns        int  `json:"max_idle_conns"`          // max idle connections (default 100)
+	MaxIdleConnsPerHost int  `json:"max_idle_conns_per_host"` // per-host (default = concurrency)
+	DNSCacheEnabled     bool `json:"dns_cache"`               // enable DNS caching
 
 	// Connection warm-up
 	WarmupConns int `json:"warmup_conns"` // number of connections to pre-establish (0 = disabled)
@@ -117,6 +121,62 @@ type Config struct {
 
 	// Request batching
 	RequestsPerIteration int `json:"requests_per_iteration"` // send N requests per worker iteration (default 1)
+
+	// CircuitBreaker pauses all workers for a few seconds after a run of
+	// consecutive failures. Off by default: a load test should keep offering
+	// the configured load (and counting the errors) even when the target fails.
+	CircuitBreaker bool `json:"circuit_breaker"`
+}
+
+// Limits applied by Validate. They bound what one gload process will try to
+// do, so a typo (or a hostile request) cannot exhaust the host.
+const (
+	MaxConcurrency = 100_000
+	MaxRate        = 1_000_000 // requests (or arrivals) per second
+)
+
+// Validate checks the load-shaping parameters of a test configuration.
+func (c *Config) Validate() error {
+	if c.URL == "" && len(c.Steps) == 0 && c.Protocol == "" {
+		return fmt.Errorf("target URL is required")
+	}
+	if len(c.Stages) == 0 && c.ArrivalRate == 0 && (c.Concurrency < 1 || c.Concurrency > MaxConcurrency) {
+		return fmt.Errorf("concurrency must be between 1 and %d", MaxConcurrency)
+	}
+	if len(c.Stages) == 0 && c.Duration <= 0 {
+		return fmt.Errorf("duration must be positive")
+	}
+	if c.Timeout <= 0 {
+		return fmt.Errorf("timeout must be positive")
+	}
+	if c.RPS < 0 || c.RPS > MaxRate {
+		return fmt.Errorf("requests per second must be between 0 and %d", MaxRate)
+	}
+	if c.ArrivalRate < 0 || c.ArrivalRate > MaxRate {
+		return fmt.Errorf("arrival rate must be between 0 and %d", MaxRate)
+	}
+	if c.WarmupDuration < 0 || c.ThinkTime < 0 || c.ThinkTimeMax < 0 {
+		return fmt.Errorf("warm-up and think times cannot be negative")
+	}
+	limit := MaxConcurrency
+	if c.OpenModel {
+		limit = MaxRate
+	}
+	for i, st := range c.Stages {
+		if st.Duration <= 0 {
+			return fmt.Errorf("stage %d: duration must be positive", i+1)
+		}
+		if st.Target < 0 || st.Target > limit {
+			return fmt.Errorf("stage %d: target must be between 0 and %d", i+1, limit)
+		}
+		if st.RPS < 0 || st.RPS > MaxRate {
+			return fmt.Errorf("stage %d: rps must be between 0 and %d", i+1, MaxRate)
+		}
+	}
+	if c.RequestsPerIteration < 0 || c.RequestsPerIteration > 1000 {
+		return fmt.Errorf("requests per iteration must be between 0 and 1000")
+	}
+	return nil
 }
 
 type headerFlags []string
@@ -140,6 +200,13 @@ func Parse() (*Config, error) {
 	noUI := flag.Bool("no-ui", false, "Disable TUI, print summary only")
 	webMode := flag.Bool("web", false, "Start web UI server instead of CLI")
 	port := flag.Int("port", 8080, "Web server port (used with --web)")
+	defaultBind := "127.0.0.1"
+	if v := strings.TrimSpace(os.Getenv("GLOAD_BIND")); v != "" {
+		defaultBind = v // the Docker image sets GLOAD_BIND=0.0.0.0
+	}
+	bind := flag.String("bind", defaultBind, "Listen address for --web/--worker (env GLOAD_BIND); non-loopback requires GLOAD_TOKEN")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate file (serve HTTPS with --web/--worker)")
+	tlsKey := flag.String("tls-key", "", "TLS private key file (with --tls-cert)")
 	cookies := flag.Bool("cookies", false, "Enable per-worker cookie jar for session persistence")
 	workerMode := flag.Bool("worker", false, "Run as a distributed worker node")
 	workers := flag.String("workers", "", "Comma-separated worker URLs for distributed testing")
@@ -157,10 +224,20 @@ func Parse() (*Config, error) {
 		}
 	}
 
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return nil, fmt.Errorf("--tls-cert and --tls-key must be given together")
+	}
+	if *port < 1 || *port > 65535 {
+		return nil, fmt.Errorf("port must be between 1 and 65535")
+	}
+
 	if *workerMode {
 		return &Config{
 			WorkerMode: true,
 			Port:       *port,
+			Bind:       *bind,
+			TLSCert:    *tlsCert,
+			TLSKey:     *tlsKey,
 		}, nil
 	}
 
@@ -168,6 +245,9 @@ func Parse() (*Config, error) {
 		return &Config{
 			WebMode: true,
 			Port:    *port,
+			Bind:    *bind,
+			TLSCert: *tlsCert,
+			TLSKey:  *tlsKey,
 			Workers: workerURLs,
 		}, nil
 	}
@@ -185,7 +265,7 @@ func Parse() (*Config, error) {
 		headerMap[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
 	}
 
-	return &Config{
+	cfg := &Config{
 		URL:         *url,
 		Method:      strings.ToUpper(*method),
 		Body:        *body,
@@ -197,5 +277,9 @@ func Parse() (*Config, error) {
 		NoUI:        *noUI,
 		CookieJar:   *cookies,
 		Workers:     workerURLs,
-	}, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }

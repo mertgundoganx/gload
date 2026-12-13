@@ -21,7 +21,12 @@ linters:
       # flushing, rolling back a finished transaction, etc.
       - linters:
           - errcheck
-        text: "Error return value of `[^`]*\\.(Close|Write|WriteString|WriteField|Flush|Rollback|Encode|SetWriteDeadline)` is not checked"
+        text: "Error return value of `[^`]*\\.(Close|CloseNow|Write|WriteString|WriteField|Flush|Rollback|Encode|SetWriteDeadline)` is not checked"
       - linters:
           - errcheck
         text: "Error return value of `(io\\.Copy|fmt\\.Sscanf|fmt\\.Fprint|fmt\\.Fprintf|fmt\\.Fprintln)` is not checked"
+
+# Fail CI on unformatted code (`golangci-lint fmt` applies the fixes).
+formatters:
+  enable:
+    - gofmt

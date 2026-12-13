@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/prom"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/prom"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // capacityConfigForService builds a runner config that reproduces the service's
@@ -87,9 +87,9 @@ func (s *Server) startCapacityProbe(w http.ResponseWriter, _ *http.Request, id i
 	// adaptive methodology with no user-facing knobs. It auto-ramps to the knee
 	// and stops; there's nothing to tune.
 	s.mu.Lock()
-	if _, running := s.runs[id]; running {
+	if err := s.canStartLocked(id); err != nil {
 		s.mu.Unlock()
-		http.Error(w, "test already running", http.StatusConflict)
+		runError(w, err)
 		return
 	}
 
@@ -97,14 +97,18 @@ func (s *Server) startCapacityProbe(w http.ResponseWriter, _ *http.Request, id i
 	ctx, cancel := context.WithCancel(context.Background())
 	r := runner.New(cfg)
 	// Duration is unknown (adaptive); use a nominal value for the run registry.
-	s.runs[id] = &runState{runner: r, cancel: cancel, duration: 0, kind: "capacity"}
+	rs := &runState{runner: r, cancel: cancel, duration: 0, kind: "capacity"}
+	s.runs[id] = rs
 	prom.Global.SetRunning(len(s.runs))
+	s.runWG.Add(1)
 	s.mu.Unlock()
 
 	svcName := svc.Name
 
 	go func() {
+		defer s.runWG.Done()
 		res := r.RunCapacityProbe(ctx, runner.CapacityConfig{})
+		cancel()
 		r.Close()
 
 		if data, mErr := json.Marshal(res); mErr == nil {
@@ -121,7 +125,9 @@ func (s *Server) startCapacityProbe(w http.ResponseWriter, _ *http.Request, id i
 		})
 
 		s.mu.Lock()
-		delete(s.runs, id)
+		if s.runs[id] == rs {
+			delete(s.runs, id)
+		}
 		prom.Global.SetRunning(len(s.runs))
 		s.mu.Unlock()
 	}()

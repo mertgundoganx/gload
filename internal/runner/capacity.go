@@ -96,6 +96,13 @@ func (c CapacityConfig) buildLevels() []int {
 // take before it degrades?" without overshooting into a pointless overload.
 func (r *Runner) RunCapacityProbe(ctx context.Context, cc CapacityConfig) CapacityResult {
 	cc.applyDefaults()
+	defer r.Metrics.Stop()
+	r.Metrics.MarkLoadStart()
+
+	// The probe's workers run until this context ends; cancelling it when the
+	// probe finishes is what lets them exit (parking them is not enough).
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var (
 		desired atomic.Int64
@@ -111,10 +118,8 @@ func (r *Runner) RunCapacityProbe(ctx context.Context, cc CapacityConfig) Capaci
 				return
 			}
 			if id >= desired.Load() {
-				select {
-				case <-ctx.Done():
+				if !sleepCtx(ctx, 100*time.Millisecond) {
 					return
-				case <-time.After(100 * time.Millisecond):
 				}
 				continue
 			}
@@ -213,14 +218,10 @@ func (r *Runner) RunCapacityProbe(ctx context.Context, cc CapacityConfig) Capaci
 	}
 	result.MaxRPS = bestRPS
 
-	desired.Store(0)
-	// Best-effort drain; ctx is usually still live here.
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-	}
+	// Stop the workers and wait for them: in-flight requests abort on the
+	// cancelled context, so this returns promptly.
+	cancel()
+	wg.Wait()
 	return result
 }
 

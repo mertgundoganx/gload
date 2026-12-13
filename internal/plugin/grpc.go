@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"time"
 )
@@ -48,32 +49,43 @@ func (p *GRPCPlugin) Execute(ctx context.Context) RequestResult {
 
 	var conn net.Conn
 	var err error
-
-	dialer := &net.Dialer{Timeout: p.timeout}
-
+	netDialer := &net.Dialer{Timeout: p.timeout}
 	if p.useTLS && !p.plaintext {
-		conn, err = tls.DialWithDialer(&net.Dialer{Timeout: p.timeout}, "tcp", p.address, &tls.Config{
-			NextProtos: []string{"h2"}, // gRPC requires HTTP/2
-		})
+		// gRPC requires HTTP/2, negotiated via ALPN. DialContext (unlike
+		// tls.DialWithDialer) also aborts the handshake on cancellation.
+		d := &tls.Dialer{NetDialer: netDialer, Config: &tls.Config{NextProtos: []string{"h2"}}}
+		conn, err = d.DialContext(ctx, "tcp", p.address)
+		if err == nil {
+			if proto := conn.(*tls.Conn).ConnectionState().NegotiatedProtocol; proto != "h2" {
+				conn.Close()
+				return RequestResult{Latency: time.Since(start), Error: fmt.Errorf("grpc: server did not negotiate HTTP/2 (ALPN %q)", proto)}
+			}
+		}
 	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", p.address)
+		conn, err = netDialer.DialContext(ctx, "tcp", p.address)
+	}
+	if err != nil {
+		return RequestResult{StatusCode: 0, Latency: time.Since(start), Error: err}
+	}
+	defer conn.Close()
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
 	}
 
+	// Speak just enough HTTP/2 to prove an HTTP/2 server is answering: send
+	// the connection preface and an empty SETTINGS frame, then expect the
+	// server's SETTINGS frame (every HTTP/2 server sends one first).
+	if _, err := conn.Write(append([]byte(http2Preface), emptySettingsFrame...)); err != nil {
+		return RequestResult{Latency: time.Since(start), Error: err}
+	}
+	var hdr [9]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return RequestResult{Latency: time.Since(start), Error: fmt.Errorf("grpc: no HTTP/2 response: %w", err)}
+	}
 	latency := time.Since(start)
-
-	if err != nil {
-		return RequestResult{StatusCode: 0, Latency: latency, Error: err}
-	}
-
-	// Send HTTP/2 connection preface + gRPC health check
-	// PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n
-	preface := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, err = conn.Write(preface)
-	conn.Close()
-
-	if err != nil {
-		return RequestResult{StatusCode: 0, Latency: latency, Error: err}
+	if hdr[3] != http2FrameSettings {
+		return RequestResult{Latency: latency, Error: fmt.Errorf("grpc: expected an HTTP/2 SETTINGS frame, got frame type %d", hdr[3])}
 	}
 
 	return RequestResult{
@@ -81,9 +93,18 @@ func (p *GRPCPlugin) Execute(ctx context.Context) RequestResult {
 		Latency:    latency,
 		Metadata: map[string]string{
 			"protocol": "h2",
-			"tls":      fmt.Sprintf("%v", p.useTLS),
+			"tls":      fmt.Sprintf("%v", p.useTLS && !p.plaintext),
 		},
 	}
 }
+
+const (
+	http2Preface       = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	http2FrameSettings = 0x4
+)
+
+// emptySettingsFrame is a SETTINGS frame with no parameters: length 0,
+// type 0x4, flags 0, stream 0.
+var emptySettingsFrame = []byte{0, 0, 0, http2FrameSettings, 0, 0, 0, 0, 0}
 
 func (p *GRPCPlugin) Close() error { return nil }

@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 type tickMsg time.Time
@@ -36,7 +36,7 @@ func (m model) Init() tea.Cmd {
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.cancel()
@@ -44,6 +44,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tickMsg:
+		if m.done {
+			return m, nil // final results are frozen; stop polling
+		}
 		m.snapshot = m.runner.Metrics.Snapshot()
 		return m, tickCmd()
 
@@ -56,8 +59,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m model) View() string {
-	return renderView(m)
+func (m model) View() tea.View {
+	v := tea.NewView(renderView(m))
+	v.AltScreen = true
+	return v
 }
 
 func tickCmd() tea.Cmd {

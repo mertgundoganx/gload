@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/notifier"
-	"github.com/mertgundoganx/gload/internal/plugin"
-	"github.com/mertgundoganx/gload/internal/scheduler"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/notifier"
+	"github.com/mertgundoganx/gload/v2/internal/plugin"
+	"github.com/mertgundoganx/gload/v2/internal/scheduler"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // ---------- Settings ----------
@@ -324,52 +327,67 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
 	urlsStr, _ := s.store.GetSetting("worker_urls")
-	if urlsStr == "" {
-		writeJSON(w, http.StatusOK, []interface{}{})
-		return
-	}
-
-	type workerStatus struct {
-		URL    string `json:"url"`
-		Status string `json:"status"`
-	}
-
-	var workers []workerStatus
-	for _, u := range strings.Split(urlsStr, ",") {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		ws := workerStatus{URL: u, Status: "unreachable"}
-		client := &http.Client{Timeout: 2 * time.Second}
-		resp, err := client.Get(u + "/worker/health")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				ws.Status = "healthy"
-			}
-		}
-		workers = append(workers, ws)
-	}
-
-	writeJSON(w, http.StatusOK, workers)
+	writeJSON(w, http.StatusOK, s.checkWorkers(splitWorkerURLs(urlsStr)))
 }
 
-// workerHealth pings a worker's /worker/health and returns "healthy" or
-// "unreachable".
-func workerHealth(u string) string {
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(u + "/worker/health")
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return "healthy"
+type workerStatus struct {
+	URL    string `json:"url"`
+	Status string `json:"status"`
+}
+
+// splitWorkerURLs parses a comma-separated worker URL list.
+func splitWorkerURLs(list string) []string {
+	var out []string
+	for _, u := range strings.Split(list, ",") {
+		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+			out = append(out, u)
 		}
+	}
+	return out
+}
+
+// checkWorkers probes every worker concurrently (each probe may take up to
+// its 2s timeout, so a sequential loop would scale with the worker count).
+func (s *Server) checkWorkers(urls []string) []workerStatus {
+	out := make([]workerStatus, len(urls))
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = workerStatus{URL: u, Status: s.workerHealth(u)}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// workerHealth calls the worker's authenticated status endpoint, so a worker
+// that rejects this server's token shows up as "unauthorized" rather than
+// "healthy". Returns "healthy", "unauthorized" or "unreachable".
+func (s *Server) workerHealth(u string) string {
+	req, err := http.NewRequest(http.MethodGet, u+"/worker/status", nil)
+	if err != nil {
+		return "unreachable"
+	}
+	auth.SetBearer(req, s.workerToken)
+	resp, err := workerClient.Do(req)
+	if err != nil {
+		return "unreachable"
+	}
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return "healthy"
+	case http.StatusUnauthorized:
+		return "unauthorized"
 	}
 	return "unreachable"
 }
+
+// workerClient talks to distributed workers.
+var workerClient = &http.Client{Timeout: 10 * time.Second}
 
 // handleTestWorkers checks connectivity to the worker URLs supplied in the body
 // (what's currently typed in the form), without needing to save first.
@@ -385,16 +403,7 @@ func (s *Server) handleTestWorkers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	type workerStatus struct {
-		URL    string `json:"url"`
-		Status string `json:"status"`
-	}
-	out := []workerStatus{}
-	for _, u := range strings.Split(body.URLs, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			out = append(out, workerStatus{URL: u, Status: workerHealth(u)})
-		}
-	}
+	out := s.checkWorkers(splitWorkerURLs(body.URLs))
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -432,93 +441,141 @@ func (s *Server) runDistributed(w http.ResponseWriter, r *http.Request, id int64
 	}
 
 	urlsStr, _ := s.store.GetSetting("worker_urls")
-	if urlsStr == "" {
-		http.Error(w, "no workers configured", http.StatusBadRequest)
-		return
-	}
-
-	var workerURLs []string
-	for _, u := range strings.Split(urlsStr, ",") {
-		u = strings.TrimSpace(u)
-		if u != "" {
-			workerURLs = append(workerURLs, u)
-		}
-	}
+	workerURLs := splitWorkerURLs(urlsStr)
 	if len(workerURLs) == 0 {
 		http.Error(w, "no workers configured", http.StatusBadRequest)
 		return
 	}
 
-	dur, err := time.ParseDuration(svc.Duration)
+	cfg, _, err := serviceConfig(svc)
 	if err != nil {
-		http.Error(w, "invalid duration: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	timeout, err := time.ParseDuration(svc.Timeout)
-	if err != nil {
-		timeout = 30 * time.Second
+	if err := cfg.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 
-	// Split concurrency evenly across workers.
-	perWorker := svc.Concurrency / len(workerURLs)
-	if perWorker < 1 {
-		perWorker = 1
-	}
-
-	cfg := &config.Config{
-		URL:                  svc.URL,
-		Method:               strings.ToUpper(svc.Method),
-		Body:                 svc.Body,
-		Headers:              svc.Headers,
-		Concurrency:          perWorker,
-		Duration:             dur,
-		Timeout:              timeout,
-		NoUI:                 true,
-		CookieJar:            svc.CookieJar == 1,
-		WarmupConns:          svc.WarmupConns,
-		AdaptiveConcurrency:  svc.AdaptiveConcurrency != 0,
-		AdaptiveTargetMs:     svc.AdaptiveTargetMs,
-		RequestsPerIteration: svc.RequestsPerIteration,
-	}
-	if cfg.RequestsPerIteration <= 0 {
-		cfg.RequestsPerIteration = 1
-	}
-
-	// Parse scenario steps if present.
-	if svc.Steps != "" && svc.Steps != "[]" {
-		var steps []config.Step
-		if err := json.Unmarshal([]byte(svc.Steps), &steps); err == nil && len(steps) > 0 {
-			cfg.Steps = steps
+	// Only healthy workers take a share, so the total load matches the
+	// service's settings even when some workers are down.
+	var healthy, failed []string
+	for _, st := range s.checkWorkers(workerURLs) {
+		if st.Status == "healthy" {
+			healthy = append(healthy, st.URL)
+		} else {
+			failed = append(failed, st.URL)
 		}
 	}
+	healthy = healthy[:usableWorkers(cfg, len(healthy))]
+	if len(healthy) == 0 {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+			"error": "no healthy workers", "failed": failed,
+		})
+		return
+	}
 
-	// Send config to each worker.
-	client := &http.Client{Timeout: 10 * time.Second}
-	cfgJSON, _ := json.Marshal(cfg)
-
-	var started []string
-	var failed []string
-	for _, u := range workerURLs {
-		resp, err := client.Post(u+"/worker/run", "application/json", bytes.NewReader(cfgJSON))
+	// Start every worker concurrently so they begin at (nearly) the same time.
+	results := make([]bool, len(healthy))
+	shares := make([]int, len(healthy))
+	var wg sync.WaitGroup
+	for i, u := range healthy {
+		part := splitConfig(*cfg, i, len(healthy))
+		shares[i] = part.Concurrency
+		body, err := json.Marshal(part)
 		if err != nil {
-			failed = append(failed, u)
 			continue
 		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, err := http.NewRequest(http.MethodPost, u+"/worker/run", bytes.NewReader(body))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			auth.SetBearer(req, s.workerToken)
+			resp, err := workerClient.Do(req)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			results[i] = resp.StatusCode == http.StatusOK
+		}()
+	}
+	wg.Wait()
+
+	started := []string{}
+	for i, u := range healthy {
+		if results[i] {
 			started = append(started, u)
 		} else {
 			failed = append(failed, u)
 		}
 	}
+	if failed == nil {
+		failed = []string{}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "distributed",
-		"started": started,
-		"failed":  failed,
-		"workers": len(workerURLs),
-		"concurrency_per_worker": perWorker,
+		"status":                 "distributed",
+		"started":                started,
+		"failed":                 failed,
+		"workers":                len(workerURLs),
+		"concurrency_per_worker": shares[0], // largest share, kept for compatibility
+		"shares":                 shares,
 	})
+}
+
+// usableWorkers caps the number of workers so that every positive limit
+// (concurrency, RPS, arrival rate, stage RPS) still gives each worker at least
+// 1: a share of 0 would mean "unlimited" on that worker.
+func usableWorkers(cfg *config.Config, available int) int {
+	n := available
+	limit := func(v int) {
+		if v > 0 && v < n {
+			n = v
+		}
+	}
+	if len(cfg.Stages) == 0 && cfg.ArrivalRate == 0 {
+		limit(cfg.Concurrency)
+	}
+	limit(cfg.RPS)
+	limit(cfg.ArrivalRate)
+	for _, st := range cfg.Stages {
+		limit(st.RPS)
+	}
+	return n
+}
+
+// splitConfig returns worker i's (of n) share of cfg: concurrency, RPS,
+// arrival rate and stage targets are divided so the shares add up exactly to
+// the original values.
+func splitConfig(cfg config.Config, i, n int) config.Config {
+	share := func(total int) int {
+		if total <= 0 {
+			return total
+		}
+		v := total / n
+		if i < total%n {
+			v++
+		}
+		return v
+	}
+	cfg.Concurrency = max(share(cfg.Concurrency), 1)
+	cfg.RPS = share(cfg.RPS)
+	cfg.ArrivalRate = share(cfg.ArrivalRate)
+	if len(cfg.Stages) > 0 {
+		stages := make([]config.Stage, len(cfg.Stages))
+		for j, st := range cfg.Stages {
+			st.Target = share(st.Target)
+			st.RPS = share(st.RPS)
+			stages[j] = st
+		}
+		cfg.Stages = stages
+	}
+	return cfg
 }
 
 // ---------- Workspaces ----------
@@ -714,11 +771,23 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 		"os":         runtime.GOOS,
 		"arch":       runtime.GOARCH,
 		"goroutines": runtime.NumGoroutine(),
+		"auth":       s.guard.Enabled(),
 	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	uptime := time.Since(s.startTime)
+
+	// Probes are unauthenticated: when auth is on, they get the status only,
+	// not internals such as the database path or memory statistics.
+	if !s.guard.Authorized(r) {
+		status, overall := http.StatusOK, "healthy"
+		if err := s.store.Ping(); err != nil {
+			status, overall = http.StatusServiceUnavailable, "degraded"
+		}
+		writeJSON(w, status, map[string]string{"status": overall})
+		return
+	}
 
 	// Database check.
 	dbStatus := "ok"
@@ -751,9 +820,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, status, map[string]interface{}{
-		"status":  overall,
-		"version": AppVersion,
-		"uptime":  uptime.String(),
+		"status":         overall,
+		"version":        AppVersion,
+		"uptime":         uptime.String(),
 		"uptime_seconds": int(uptime.Seconds()),
 		"go_version":     runtime.Version(),
 		"goroutines":     runtime.NumGoroutine(),
@@ -764,10 +833,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"stats":  dbStats,
 		},
 		"memory": map[string]interface{}{
-			"alloc_mb":       float64(mem.Alloc) / 1024 / 1024,
-			"sys_mb":         float64(mem.Sys) / 1024 / 1024,
-			"gc_cycles":      mem.NumGC,
-			"heap_objects":   mem.HeapObjects,
+			"alloc_mb":     float64(mem.Alloc) / 1024 / 1024,
+			"sys_mb":       float64(mem.Sys) / 1024 / 1024,
+			"gc_cycles":    mem.NumGC,
+			"heap_objects": mem.HeapObjects,
 		},
 	})
 }

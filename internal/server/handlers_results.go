@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	ghub "github.com/mertgundoganx/gload/internal/github"
-	"github.com/mertgundoganx/gload/internal/junit"
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/report"
-	"github.com/mertgundoganx/gload/internal/storage"
+	ghub "github.com/mertgundoganx/gload/v2/internal/github"
+	"github.com/mertgundoganx/gload/v2/internal/junit"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/report"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 func (s *Server) resultsService(w http.ResponseWriter, _ *http.Request, id int64) {

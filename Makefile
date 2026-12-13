@@ -1,7 +1,8 @@
 .PHONY: build test lint vet clean run docker release help css licenses
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS = -ldflags "-X main.Version=$(VERSION)"
+# -trimpath keeps local paths out of the binary; -s -w strips debug info.
+LDFLAGS = -trimpath -ldflags "-s -w -X main.Version=$(VERSION)"
 
 ## help: Show this help message
 help:
@@ -44,7 +45,7 @@ cover:
 
 ## lint: Run golangci-lint
 lint:
-	@which golangci-lint > /dev/null 2>&1 || (echo "Install: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest" && exit 1)
+	@which golangci-lint > /dev/null 2>&1 || (echo "Install: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest" && exit 1)
 	golangci-lint run ./...
 
 ## vet: Run go vet
@@ -53,7 +54,7 @@ vet:
 
 ## clean: Remove build artifacts
 clean:
-	rm -f gload coverage.out coverage.html
+	rm -f gload coverage.txt coverage.html
 	rm -f gload-*
 
 ## run: Build and run the web server
@@ -71,7 +72,7 @@ css:
 
 ## docker: Build Docker image
 docker:
-	docker build -t gload:$(VERSION) -t gload:latest .
+	docker build --build-arg VERSION=$(VERSION) -t gload:$(VERSION) -t gload:latest .
 
 ## compose: Start full stack
 compose:

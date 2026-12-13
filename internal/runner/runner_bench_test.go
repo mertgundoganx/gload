@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // BenchmarkExecuteStatic measures the full per-request path against a local

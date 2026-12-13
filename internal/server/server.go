@@ -5,25 +5,28 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/prom"
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/web"
+	"github.com/mertgundoganx/gload/v2/internal/auth"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/prom"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/web"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
 
 // AppVersion is set from main to expose via the /api/version endpoint.
-var AppVersion = "1.1.0"
+var AppVersion = "2.0.0"
 
 type runState struct {
 	runner   *runner.Runner
@@ -41,6 +44,15 @@ type Server struct {
 	queueRunning bool
 	startTime    time.Time
 	broadcast    *broadcastHub
+	guard        *auth.Guard
+	// workerToken is presented to distributed workers (GLOAD_WORKER_TOKEN,
+	// falling back to GLOAD_TOKEN).
+	workerToken string
+	// shuttingDown rejects new test starts once a graceful shutdown begins.
+	shuttingDown bool
+	// runWG tracks every in-flight run (including saving its result), so
+	// shutdown can wait for results to be persisted before closing the DB.
+	runWG sync.WaitGroup
 }
 
 // broadcastHub manages WebSocket connections for real-time event broadcasting.
@@ -68,21 +80,30 @@ func (h *broadcastHub) remove(conn *websocket.Conn) {
 func (h *broadcastHub) send(event string, data interface{}) {
 	msg := map[string]interface{}{"event": event, "data": data}
 
+	// Snapshot the clients, then write without holding the lock and to all
+	// clients in parallel: one slow client must neither delay the others nor
+	// block connects/disconnects (which need the write lock).
 	h.mu.RLock()
-	var failed []*websocket.Conn
+	clients := make([]*websocket.Conn, 0, len(h.clients))
 	for conn := range h.clients {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := wsjson.Write(ctx, conn, msg); err != nil {
-			failed = append(failed, conn)
-		}
-		cancel()
+		clients = append(clients, conn)
 	}
 	h.mu.RUnlock()
 
-	for _, c := range failed {
-		h.remove(c)
-		c.Close(websocket.StatusGoingAway, "")
+	var wg sync.WaitGroup
+	for _, conn := range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := wsjson.Write(ctx, conn, msg); err != nil {
+				h.remove(conn)
+				conn.Close(websocket.StatusGoingAway, "")
+			}
+		}()
 	}
+	wg.Wait()
 }
 
 // wsAcceptOptions returns AcceptOptions for WebSocket upgrades. By default the
@@ -107,29 +128,67 @@ func wsAcceptOptions() *websocket.AcceptOptions {
 	return &websocket.AcceptOptions{OriginPatterns: patterns}
 }
 
-// New creates a new Server backed by the given storage.
+// New creates a new Server backed by the given storage. Authentication is
+// taken from GLOAD_TOKEN (none when unset) and extra Host names from
+// GLOAD_ALLOWED_HOSTS.
 func New(store *storage.Storage) *Server {
 	return &Server{
-		store:     store,
-		runs:      make(map[int64]*runState),
-		startTime: time.Now(),
-		broadcast: newBroadcastHub(),
+		store:       store,
+		runs:        make(map[int64]*runState),
+		startTime:   time.Now(),
+		broadcast:   newBroadcastHub(),
+		guard:       auth.New(auth.TokenFromEnv(), auth.AllowedHostsFromEnv()),
+		workerToken: auth.WorkerTokenFromEnv(),
 	}
 }
 
-// CreateHTTPServer creates and returns an *http.Server with all routes registered.
-func (s *Server) CreateHTTPServer(port int) (*http.Server, error) {
+// SetToken replaces the access token ("" disables authentication).
+func (s *Server) SetToken(token string) {
+	s.guard = auth.New(token, auth.AllowedHostsFromEnv())
+}
+
+// publicPath reports endpoints reachable without authentication: the login
+// page and its assets, plus the probe/scrape endpoints (which expose only
+// aggregate, non-sensitive data to unauthenticated callers).
+func publicPath(path string) bool {
+	switch path {
+	case "/login", "/health", "/ready", "/metrics":
+		return true
+	}
+	return strings.HasPrefix(path, "/static/")
+}
+
+// unauthorized answers API calls with 401 and sends browsers to the login page.
+func unauthorized(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/" {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+}
+
+// CreateHTTPServer creates and returns an *http.Server with all routes
+// registered, listening on bind:port.
+func (s *Server) CreateHTTPServer(bind string, port int) (*http.Server, error) {
 	mux := http.NewServeMux()
 
-	// Static files from embedded FS
+	// Static files from the embedded FS, with ETags (embedded files carry no
+	// modification time) so browsers revalidate cheaply instead of
+	// re-downloading app.js on every load.
 	staticFS, err := fs.Sub(web.Assets, "static")
 	if err != nil {
 		return nil, fmt.Errorf("embedded static fs: %w", err)
 	}
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	static, err := newStaticHandler(staticFS)
+	if err != nil {
+		return nil, err
+	}
+	mux.Handle("/static/", http.StripPrefix("/static/", static))
 
 	// Pages
 	mux.HandleFunc("/", s.handleIndex)
+	mux.HandleFunc("/login", s.handleLogin)
+	mux.HandleFunc("/logout", s.handleLogout)
 
 	// API
 	mux.HandleFunc("/api/templates", s.handleTemplates)
@@ -171,41 +230,61 @@ func (s *Server) CreateHTTPServer(port int) (*http.Server, error) {
 		logger.Info("pprof profiling endpoints enabled")
 	}
 
-	addr := fmt.Sprintf(":%d", port)
-	logger.Info("web server listening", logger.Fields("addr", addr))
-	handler := securityHeaders(limitBody(gzipMiddleware(mux)))
-	return &http.Server{Addr: addr, Handler: handler}, nil
+	addr := net.JoinHostPort(bind, strconv.Itoa(port))
+	logger.Info("web server listening", logger.Fields("addr", addr, "auth", s.guard.Enabled()))
+	handler := securityHeaders(s.guard.Middleware(limitBody(gzipMiddleware(mux)), publicPath, unauthorized))
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}, nil
 }
 
-// ListenAndServe starts the HTTP server on the given port.
-func (s *Server) ListenAndServe(port int) error {
-	httpServer, err := s.CreateHTTPServer(port)
-	if err != nil {
-		return err
-	}
-	return httpServer.ListenAndServe()
+// BeginShutdown stops new tests (manual, queued or scheduled) from starting.
+func (s *Server) BeginShutdown() {
+	s.mu.Lock()
+	s.shuttingDown = true
+	s.mu.Unlock()
 }
 
-// WaitForTests waits for all running tests to complete or the context to expire.
+// isShuttingDown reports whether a graceful shutdown is in progress.
+func (s *Server) isShuttingDown() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.shuttingDown
+}
+
+// WaitForTests waits for all running tests to complete or the context to
+// expire. On expiry it cancels the remaining runs and still waits (briefly)
+// for their partial results to be saved, so the database is not closed under
+// them.
 func (s *Server) WaitForTests(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			logger.Warn("timeout waiting for tests, forcing shutdown")
-			// Cancel all running tests
+			logger.Warn("timeout waiting for tests, stopping them")
 			s.mu.Lock()
 			for _, rs := range s.runs {
 				rs.cancel()
 			}
 			s.mu.Unlock()
+			done := make(chan struct{})
+			go func() { s.runWG.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				logger.Warn("timed out waiting for cancelled tests to save their results")
+			}
 			return
 		case <-ticker.C:
 			s.mu.RLock()
 			count := len(s.runs)
 			s.mu.RUnlock()
 			if count == 0 {
+				s.runWG.Wait() // results of just-finished runs are being saved
 				logger.Info("all tests completed, shutting down")
 				return
 			}
@@ -222,6 +301,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := web.Assets.ReadFile("templates/index.html")
+	w.Header().Set("Cache-Control", "no-cache")
 	if err != nil {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>gload</title></head><body><h1>gload web UI</h1><p>Place your template at web/templates/index.html</p></body></html>`)

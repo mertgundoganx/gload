@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/notifier"
-	"github.com/mertgundoganx/gload/internal/storage"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/notifier"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
 
 // dbError logs the real error and returns a generic message to the client.

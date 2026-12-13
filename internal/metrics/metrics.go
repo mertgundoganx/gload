@@ -14,9 +14,11 @@ import (
 // distributions. Instead of storing every latency value (which can consume
 // hundreds of MB for long tests), it uses bucketed counting with variable
 // precision: 1us for <10ms, 10us for 10-100ms, 100us for 100ms-1s, 1ms for >1s.
-// This keeps memory usage under ~500KB regardless of test duration.
+// Memory is bounded by the number of distinct buckets (at most ~20k per
+// histogram for a 30s timeout), independent of test duration.
 type latencyHistogram struct {
 	counts map[int64]int64 // microsecond bucket -> count
+	sums   map[int64]int64 // microsecond bucket -> sum of its samples (ns)
 	count  int64
 	sum    int64 // total nanoseconds
 	min    int64 // nanoseconds, initialized to MaxInt64
@@ -30,6 +32,7 @@ type latencyHistogram struct {
 func newLatencyHistogram() *latencyHistogram {
 	return &latencyHistogram{
 		counts: make(map[int64]int64, 256),
+		sums:   make(map[int64]int64, 256),
 		min:    math.MaxInt64,
 	}
 }
@@ -59,6 +62,7 @@ func (h *latencyHistogram) record(d time.Duration) {
 		bucket = (us / 1000) * 1000
 	}
 	h.counts[bucket]++
+	h.sums[bucket] += ns
 	h.sortedCacheDirty = true
 }
 
@@ -82,7 +86,10 @@ func (h *latencyHistogram) percentile(p float64) time.Duration {
 	for _, b := range h.sortedCache {
 		cumulative += h.counts[b]
 		if cumulative >= target {
-			return time.Duration(b) * time.Microsecond
+			// Report the mean of the samples in the bucket: exact when they
+			// are identical, and unbiased otherwise (the bucket's lower bound
+			// would read low by up to a full bucket, e.g. 1ms above 1s).
+			return time.Duration(h.sums[b] / h.counts[b])
 		}
 	}
 	return time.Duration(h.max)
@@ -117,6 +124,7 @@ func (h *latencyHistogram) mergeFrom(o *latencyHistogram) {
 	}
 	for b, c := range o.counts {
 		h.counts[b] += c
+		h.sums[b] += o.sums[b]
 	}
 	h.count += o.count
 	h.sum += o.sum
@@ -134,7 +142,7 @@ type TimingBreakdown struct {
 	DNSLookup  time.Duration `json:"dns_ms"`
 	TCPConnect time.Duration `json:"tcp_ms"`
 	TLSShake   time.Duration `json:"tls_ms"`
-	TTFB       time.Duration `json:"ttfb_ms"`    // time to first byte
+	TTFB       time.Duration `json:"ttfb_ms"` // time to first byte
 	Transfer   time.Duration `json:"transfer_ms"`
 }
 
@@ -159,7 +167,7 @@ type RateLimitPoint struct {
 // TLSInfo captures TLS handshake timing and certificate details.
 type TLSInfo struct {
 	HandshakeTime time.Duration
-	Protocol      string    // "TLS 1.3", "TLS 1.2", etc.
+	Protocol      string // "TLS 1.3", "TLS 1.2", etc.
 	CipherSuite   string
 	ServerName    string
 	NotBefore     time.Time
@@ -185,7 +193,6 @@ type CircuitEvent struct {
 	Reason    string        `json:"reason"`
 }
 
-
 // metricShard holds the parts of recording that need a lock (the latency
 // histogram and the per-code / per-second maps). Sharding these across many
 // independent locks removes the single-mutex bottleneck that otherwise
@@ -195,8 +202,7 @@ type metricShard struct {
 	mu          sync.Mutex
 	hist        *latencyHistogram
 	statusCodes map[int]int
-	reqsPerSec  map[int]int // second -> total requests (for 429 correlation)
-	_           [24]byte    // pad toward a cache line
+	_           [32]byte // pad toward a cache line
 }
 
 type Metrics struct {
@@ -207,6 +213,12 @@ type Metrics struct {
 	errors    atomic.Int64
 	corrected atomic.Int64 // coordinated-omission-corrected synthetic records
 	valFails  atomic.Int64
+	dropped   atomic.Int64 // open-model arrivals dropped at the in-flight cap
+
+	// loadStartNanos marks when load generation began (after connection
+	// warm-up); endNanos freezes Duration/RPS once the run is over (0 = live).
+	loadStartNanos atomic.Int64
+	endNanos       atomic.Int64
 
 	// Request timing breakdown — atomic nanosecond sums.
 	timingCount atomic.Int64
@@ -222,7 +234,7 @@ type Metrics struct {
 	tlsInfo           atomic.Pointer[TLSInfo]
 
 	// Sharded histogram + status/second maps.
-	shards   []*metricShard
+	shards    []*metricShard
 	shardMask uint32
 
 	// Active concurrency (for the timeline) and warm-up cutoff (unix nanos, 0=off).
@@ -267,24 +279,25 @@ func (m *Metrics) shardFor(hint int) *metricShard {
 func (m *Metrics) NumShards() int { return len(m.shards) }
 
 type Snapshot struct {
-	Duration    time.Duration
-	TotalReqs   int
-	Errors      int
-	RPS         float64
-	AvgLatency  time.Duration
-	P50Latency  time.Duration
-	P95Latency  time.Duration
-	P99Latency  time.Duration
-	MinLatency  time.Duration
-	MaxLatency  time.Duration
-	StatusCodes map[int]int
-	Latencies       []time.Duration
-	Timeline        []TimelinePoint
-	TLSInfo         *TLSInfo      `json:"-"`
-	AvgTLSHandshake time.Duration
-	RateLimit       *RateLimitInfo `json:"-"`
-	CircuitEvents   []CircuitEvent
+	Duration           time.Duration
+	TotalReqs          int
+	Errors             int
+	RPS                float64
+	AvgLatency         time.Duration
+	P50Latency         time.Duration
+	P95Latency         time.Duration
+	P99Latency         time.Duration
+	MinLatency         time.Duration
+	MaxLatency         time.Duration
+	StatusCodes        map[int]int
+	Latencies          []time.Duration
+	Timeline           []TimelinePoint
+	TLSInfo            *TLSInfo `json:"-"`
+	AvgTLSHandshake    time.Duration
+	RateLimit          *RateLimitInfo `json:"-"`
+	CircuitEvents      []CircuitEvent
 	CorrectedReqs      int              // number of CO-corrected latency records added
+	DroppedReqs        int              // open-model arrivals dropped (counted as errors, no latency)
 	ValidationFailures int              // number of requests that failed validation
 	AvgTiming          *TimingBreakdown // average timing breakdown (nil if no data)
 }
@@ -310,7 +323,6 @@ func New() *Metrics {
 		shards[i] = &metricShard{
 			hist:        newLatencyHistogram(),
 			statusCodes: make(map[int]int),
-			reqsPerSec:  make(map[int]int),
 		}
 	}
 
@@ -347,13 +359,56 @@ func (m *Metrics) RecordAt(shard, statusCode int, latency time.Duration, isError
 		m.errors.Add(1)
 	}
 
-	sec := int(time.Since(m.startTime).Seconds())
 	sh := m.shardFor(shard)
 	sh.mu.Lock()
 	sh.hist.record(latency)
 	sh.statusCodes[statusCode]++
-	sh.reqsPerSec[sec]++
 	sh.mu.Unlock()
+}
+
+// RecordDropped counts an arrival the load generator could not start (the
+// in-flight cap was reached). It is an error and a request, but it has no
+// latency: recording 0s would make p50/avg look better the worse the overload.
+func (m *Metrics) RecordDropped() {
+	if m.warmingUp() {
+		return
+	}
+	m.totalReqs.Add(1)
+	m.errors.Add(1)
+	m.dropped.Add(1)
+}
+
+// MarkLoadStart records that load generation is starting now (after any
+// connection warm-up), so that time is not counted against RPS.
+func (m *Metrics) MarkLoadStart() {
+	m.loadStartNanos.Store(time.Now().UnixNano())
+}
+
+// Stop freezes the run's end time: later snapshots report the final duration
+// and RPS instead of decaying as wall-clock time keeps passing.
+func (m *Metrics) Stop() {
+	m.endNanos.CompareAndSwap(0, time.Now().UnixNano())
+}
+
+// endTime is the run's end (if stopped) or now.
+func (m *Metrics) endTime() time.Time {
+	if e := m.endNanos.Load(); e != 0 {
+		return time.Unix(0, e)
+	}
+	return time.Now()
+}
+
+// measuredSince is when recorded traffic begins: the later of the load start
+// and the end of the warm-up window.
+func (m *Metrics) measuredSince() time.Time {
+	t := m.startTime
+	if ls := m.loadStartNanos.Load(); ls != 0 && ls > t.UnixNano() {
+		t = time.Unix(0, ls)
+	}
+	if we := m.warmupEndNanos.Load(); we != 0 && we > t.UnixNano() {
+		t = time.Unix(0, we)
+	}
+	return t
 }
 
 // RecordCircuitEvent records a circuit breaker state change.
@@ -414,6 +469,9 @@ func (m *Metrics) RecordCorrected(latency time.Duration) {
 
 // RecordCorrectedAt is the hot-path variant with an explicit shard hint.
 func (m *Metrics) RecordCorrectedAt(shard int, latency time.Duration) {
+	if m.warmingUp() {
+		return
+	}
 	sh := m.shardFor(shard)
 	sh.mu.Lock()
 	sh.hist.record(latency)
@@ -453,25 +511,25 @@ func (m *Metrics) SetConcurrency(n int) {
 	m.activeConcurrency.Store(int64(n))
 }
 
-// histTotals merges the sharded latency histograms into one and also returns
-// the aggregate sample count and nanosecond sum. Caller owns the returned
-// histogram (do not retain shard references).
-func (m *Metrics) histTotals() (merged *latencyHistogram, sum, count int64) {
-	merged = newLatencyHistogram()
+// latencyTotals sums each shard's latency sum and sample count. Unlike merging
+// the histograms this touches no maps, and unlike a global atomic it adds no
+// cross-core contention to the per-request path.
+func (m *Metrics) latencyTotals() (sum, count int64) {
 	for _, sh := range m.shards {
 		sh.mu.Lock()
-		merged.mergeFrom(sh.hist)
+		sum += sh.hist.sum
+		count += sh.hist.count
 		sh.mu.Unlock()
 	}
-	return merged, merged.sum, merged.count
+	return sum, count
 }
 
 // Totals returns the current cumulative counters plus the aggregate latency sum
 // (nanoseconds) and sample count. Diffing two calls over a window yields that
 // window's RPS, error rate, and average latency — used by the capacity probe.
 func (m *Metrics) Totals() (reqs, errs, latSumNanos, latCount int64) {
-	_, sum, count := m.histTotals()
-	return m.totalReqs.Load(), m.errors.Load(), sum, count
+	latSum, latCount := m.latencyTotals()
+	return m.totalReqs.Load(), m.errors.Load(), latSum, latCount
 }
 
 // RecordTimelinePoint captures a periodic snapshot. Call externally (e.g. every 500ms).
@@ -481,7 +539,7 @@ func (m *Metrics) RecordTimelinePoint() {
 
 	total := m.totalReqs.Load()
 	errs := m.errors.Load()
-	_, latSum, latCount := m.histTotals()
+	latSum, latCount := m.latencyTotals()
 
 	m.tlMu.Lock()
 	defer m.tlMu.Unlock()
@@ -539,7 +597,8 @@ func (m *Metrics) Timeline() []TimelinePoint {
 }
 
 func (m *Metrics) Snapshot() Snapshot {
-	elapsed := time.Since(m.startTime)
+	end := m.endTime()
+	elapsed := end.Sub(m.startTime)
 	snap := Snapshot{
 		Duration:    elapsed,
 		TotalReqs:   int(m.totalReqs.Load()),
@@ -547,17 +606,13 @@ func (m *Metrics) Snapshot() Snapshot {
 		StatusCodes: make(map[int]int),
 	}
 
-	// Merge sharded histogram + status codes + per-second request counts.
+	// Merge sharded histogram + status codes.
 	hist := newLatencyHistogram()
-	reqsPerSec := make(map[int]int)
 	for _, sh := range m.shards {
 		sh.mu.Lock()
 		hist.mergeFrom(sh.hist)
 		for k, v := range sh.statusCodes {
 			snap.StatusCodes[k] += v
-		}
-		for s, c := range sh.reqsPerSec {
-			reqsPerSec[s] += c
 		}
 		sh.mu.Unlock()
 	}
@@ -580,6 +635,7 @@ func (m *Metrics) Snapshot() Snapshot {
 	}
 
 	snap.CorrectedReqs = int(m.corrected.Load())
+	snap.DroppedReqs = int(m.dropped.Load())
 	snap.ValidationFailures = int(m.valFails.Load())
 
 	if tc := m.timingCount.Load(); tc > 0 {
@@ -592,12 +648,15 @@ func (m *Metrics) Snapshot() Snapshot {
 		}
 	}
 
-	if hist.count == 0 {
-		return snap
+	// RPS over the measured window only: warm-up and connection pre-warming
+	// are excluded from the denominator just as their requests are excluded
+	// from the count.
+	if window := end.Sub(m.measuredSince()).Seconds(); window > 0 {
+		snap.RPS = float64(snap.TotalReqs) / window
 	}
 
-	if elapsed.Seconds() > 0 {
-		snap.RPS = float64(snap.TotalReqs) / elapsed.Seconds()
+	if hist.count == 0 {
+		return snap
 	}
 	snap.AvgLatency = hist.average()
 	snap.MinLatency = hist.minimum()
@@ -621,12 +680,8 @@ func (m *Metrics) Snapshot() Snapshot {
 				rl.RetryAfterSec = v
 			}
 		}
-		maxSec := 0
-		for s := range reqsPerSec {
-			if s > maxSec {
-				maxSec = s
-			}
-		}
+		maxSec := int(elapsed.Seconds())
+		reqsPerSec := perSecondTotals(snap.Timeline, maxSec)
 		for s := range m.hits429PerSec {
 			if s > maxSec {
 				maxSec = s
@@ -648,4 +703,82 @@ func (m *Metrics) Snapshot() Snapshot {
 	m.rlMu.Unlock()
 
 	return snap
+}
+
+// perSecondTotals derives requests per elapsed second from the timeline's
+// cumulative request counts. (Keeping a per-second map on the hot path grew
+// without bound on long runs; the timeline already has the information.)
+func perSecondTotals(tl []TimelinePoint, maxSec int) map[int]int {
+	out := make(map[int]int)
+	if len(tl) == 0 {
+		return out
+	}
+	i, cum := 0, 0
+	cumAt := func(t time.Duration) int {
+		for i < len(tl) && tl[i].Timestamp <= t {
+			cum = tl[i].TotalReqs
+			i++
+		}
+		return cum
+	}
+	prev := cumAt(0)
+	for s := 0; s <= maxSec; s++ {
+		next := cumAt(time.Duration(s+1) * time.Second)
+		if d := next - prev; d > 0 {
+			out[s] = d
+		}
+		prev = next
+	}
+	return out
+}
+
+// LatencyWindow reports latency percentiles over successive time windows
+// (each call covers the samples recorded since the previous call), which is
+// what a feedback controller needs: the cumulative histogram reacts ever more
+// slowly as a run goes on.
+type LatencyWindow struct {
+	m      *Metrics
+	counts map[int64]int64
+	sums   map[int64]int64
+}
+
+// NewLatencyWindow starts a window at the current state.
+func (m *Metrics) NewLatencyWindow() *LatencyWindow {
+	w := &LatencyWindow{m: m}
+	w.counts, w.sums = m.bucketTotals()
+	return w
+}
+
+// Percentile returns the p-th percentile of the latencies recorded since the
+// previous call, and how many samples that window held (0 = no data).
+func (w *LatencyWindow) Percentile(p float64) (time.Duration, int64) {
+	counts, sums := w.m.bucketTotals()
+	win := newLatencyHistogram()
+	for b, c := range counts {
+		if d := c - w.counts[b]; d > 0 {
+			win.counts[b] = d
+			win.sums[b] = sums[b] - w.sums[b]
+			win.count += d
+		}
+	}
+	w.counts, w.sums = counts, sums
+	if win.count == 0 {
+		return 0, 0
+	}
+	win.max = math.MaxInt64 // unused: the percentile is always found in a bucket
+	return win.percentile(p), win.count
+}
+
+// bucketTotals copies the merged per-bucket counts and sums.
+func (m *Metrics) bucketTotals() (counts, sums map[int64]int64) {
+	counts, sums = make(map[int64]int64), make(map[int64]int64)
+	for _, sh := range m.shards {
+		sh.mu.Lock()
+		for b, c := range sh.hist.counts {
+			counts[b] += c
+			sums[b] += sh.hist.sums[b]
+		}
+		sh.mu.Unlock()
+	}
+	return counts, sums
 }

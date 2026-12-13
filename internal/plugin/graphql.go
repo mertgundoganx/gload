@@ -18,7 +18,11 @@ type GraphQLPlugin struct {
 	headers   map[string]string
 	timeout   time.Duration
 	client    *http.Client
+	payload   []byte // request body, marshalled once in Init
 }
+
+// maxGraphQLResponse bounds how much of a response is read to look for errors.
+const maxGraphQLResponse = 10 << 20 // 10 MiB
 
 func (p *GraphQLPlugin) Name() string { return "graphql" }
 
@@ -48,25 +52,34 @@ func (p *GraphQLPlugin) Init(config map[string]string) error {
 			p.headers[k[7:]] = v
 		}
 	}
-	p.client = &http.Client{Timeout: p.timeout}
+	payload := map[string]interface{}{"query": p.query}
+	if p.variables != "{}" {
+		var vars interface{}
+		if err := json.Unmarshal([]byte(p.variables), &vars); err != nil {
+			return fmt.Errorf("graphql: variables must be valid JSON: %w", err)
+		}
+		payload["variables"] = vars
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("graphql: %w", err)
+	}
+	p.payload = body
+
+	// A dedicated transport: http.DefaultTransport keeps only 2 idle
+	// connections per host, so concurrent workers would constantly open new
+	// connections (handshake-inflated latency, TIME_WAIT exhaustion).
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0 // no global cap
+	transport.MaxIdleConnsPerHost = 10_000
+	p.client = &http.Client{Timeout: p.timeout, Transport: transport}
 	return nil
 }
 
 func (p *GraphQLPlugin) Execute(ctx context.Context) RequestResult {
 	start := time.Now()
 
-	payload := map[string]interface{}{
-		"query": p.query,
-	}
-	if p.variables != "" && p.variables != "{}" {
-		var vars interface{}
-		if err := json.Unmarshal([]byte(p.variables), &vars); err == nil {
-			payload["variables"] = vars
-		}
-	}
-
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, "POST", p.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", p.url, bytes.NewReader(p.payload))
 	if err != nil {
 		return RequestResult{StatusCode: 0, Latency: time.Since(start), Error: err}
 	}
@@ -82,7 +95,8 @@ func (p *GraphQLPlugin) Execute(ctx context.Context) RequestResult {
 		return RequestResult{StatusCode: 0, Latency: latency, Error: err}
 	}
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxGraphQLResponse))
+	_, _ = io.CopyN(io.Discard, resp.Body, 64<<10) // drain a little so the connection can be reused
 	resp.Body.Close()
 
 	// Check for GraphQL errors in response
@@ -103,4 +117,9 @@ func (p *GraphQLPlugin) Execute(ctx context.Context) RequestResult {
 	return RequestResult{StatusCode: resp.StatusCode, Latency: latency}
 }
 
-func (p *GraphQLPlugin) Close() error { return nil }
+func (p *GraphQLPlugin) Close() error {
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	return nil
+}

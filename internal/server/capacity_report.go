@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/runner"
-	"github.com/mertgundoganx/gload/internal/storage"
+	"github.com/mertgundoganx/gload/v2/internal/runner"
+	"github.com/mertgundoganx/gload/v2/internal/storage"
 )
 
 // ---- small formatting helpers ----

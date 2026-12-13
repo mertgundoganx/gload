@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
 )
 
 type reportData struct {
@@ -62,11 +62,11 @@ type reportData struct {
 	HasValidation      bool
 
 	// Run configuration
-	HasRunConfig    bool
-	RunType         string // "Manual", "Pattern: Spike Test", "Profile: Light", etc.
-	RunConcurrency  string
-	RunDuration     string
-	RunRPS          string
+	HasRunConfig   bool
+	RunType        string // "Manual", "Pattern: Spike Test", "Profile: Light", etc.
+	RunConcurrency string
+	RunDuration    string
+	RunRPS         string
 }
 
 type statusCodeEntry struct {
@@ -564,39 +564,39 @@ func Generate(w io.Writer, snap metrics.Snapshot, serviceName, url, method strin
 	}
 
 	data := reportData{
-		Timestamp:        time.Now().Format("2006-01-02 15:04:05 MST"),
-		Target:           url,
-		Method:           method,
-		Duration:         formatDuration(snap.Duration),
-		Concurrency:      concurrency,
-		TotalReqs:        formatNumber(snap.TotalReqs),
-		RPS:              fmt.Sprintf("%.1f", snap.RPS),
-		Errors:           formatNumber(snap.Errors),
-		ErrorRate:        formatPercent(errorRate),
-		AvgLatency:       formatLatency(snap.AvgLatency),
-		P50Latency:       formatLatency(snap.P50Latency),
-		P95Latency:       formatLatency(snap.P95Latency),
-		P99Latency:       formatLatency(snap.P99Latency),
-		MinLatency:       formatLatency(snap.MinLatency),
-		MaxLatency:       formatLatency(snap.MaxLatency),
-		StatusCodes:      scEntries,
-		LatencyBars:      bars,
-		LatencyChart:     latencyChart,
-		DonutChart:       donutChart,
-		TimelineChart:    timelineChart,
-		HasTimeline:      len(snap.Timeline) >= 2,
-		ServiceName:      displayName,
-		MethodBadgeColor: methodBadgeColor(method),
-		StatusBadge:      statusBadge,
-		StatusBadgeColor: statusBadgeColor,
-		StatusBadgeBG:    statusBadgeBG,
-		ExecSummary:      execSummary,
-		HasTiming:        hasTiming,
-		DNSLookup:        dnsLookup,
-		TCPConnect:        tcpConnect,
-		TLSHandshake:     tlsHandshake,
-		TTFB:             ttfb,
-		Transfer:         transfer,
+		Timestamp:          time.Now().Format("2006-01-02 15:04:05 MST"),
+		Target:             url,
+		Method:             method,
+		Duration:           formatDuration(snap.Duration),
+		Concurrency:        concurrency,
+		TotalReqs:          formatNumber(snap.TotalReqs),
+		RPS:                fmt.Sprintf("%.1f", snap.RPS),
+		Errors:             formatNumber(snap.Errors),
+		ErrorRate:          formatPercent(errorRate),
+		AvgLatency:         formatLatency(snap.AvgLatency),
+		P50Latency:         formatLatency(snap.P50Latency),
+		P95Latency:         formatLatency(snap.P95Latency),
+		P99Latency:         formatLatency(snap.P99Latency),
+		MinLatency:         formatLatency(snap.MinLatency),
+		MaxLatency:         formatLatency(snap.MaxLatency),
+		StatusCodes:        scEntries,
+		LatencyBars:        bars,
+		LatencyChart:       latencyChart,
+		DonutChart:         donutChart,
+		TimelineChart:      timelineChart,
+		HasTimeline:        len(snap.Timeline) >= 2,
+		ServiceName:        displayName,
+		MethodBadgeColor:   methodBadgeColor(method),
+		StatusBadge:        statusBadge,
+		StatusBadgeColor:   statusBadgeColor,
+		StatusBadgeBG:      statusBadgeBG,
+		ExecSummary:        execSummary,
+		HasTiming:          hasTiming,
+		DNSLookup:          dnsLookup,
+		TCPConnect:         tcpConnect,
+		TLSHandshake:       tlsHandshake,
+		TTFB:               ttfb,
+		Transfer:           transfer,
 		ValidationFailures: formatNumber(snap.ValidationFailures),
 		HasValidation:      snap.ValidationFailures > 0,
 	}

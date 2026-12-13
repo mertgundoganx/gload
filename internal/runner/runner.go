@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptrace"
+	neturl "net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -21,12 +22,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mertgundoganx/gload/internal/faker"
-	"github.com/mertgundoganx/gload/internal/logger"
-	"github.com/mertgundoganx/gload/internal/metrics"
-	"github.com/mertgundoganx/gload/internal/plugin"
-	"github.com/mertgundoganx/gload/pkg/config"
+	"github.com/mertgundoganx/gload/v2/internal/faker"
+	"github.com/mertgundoganx/gload/v2/internal/logger"
+	"github.com/mertgundoganx/gload/v2/internal/metrics"
+	"github.com/mertgundoganx/gload/v2/internal/plugin"
+	"github.com/mertgundoganx/gload/v2/pkg/config"
 )
+
+// dnsCacheTTL is how long a resolved host is reused.
+const dnsCacheTTL = 60 * time.Second
 
 // dnsCacheEntry holds cached DNS lookup results with an expiration time.
 type dnsCacheEntry struct {
@@ -34,32 +38,68 @@ type dnsCacheEntry struct {
 	expires time.Time
 }
 
-// dnsCacheResolver is a simple DNS cache that avoids repeated DNS lookups
-// during load tests. Entries expire after 60 seconds.
-type dnsCacheResolver struct {
-	mu    sync.RWMutex
-	cache map[string]dnsCacheEntry
+// dnsLookupCall is an in-flight lookup that concurrent callers share.
+type dnsLookupCall struct {
+	done  chan struct{}
+	addrs []string
+	err   error
 }
 
-func (r *dnsCacheResolver) lookup(host string) ([]string, error) {
-	r.mu.RLock()
-	entry, ok := r.cache[host]
-	r.mu.RUnlock()
+// dnsCacheResolver caches DNS lookups during load tests, so thousands of new
+// connections do not each hit the resolver. Concurrent misses for the same
+// host share a single lookup.
+type dnsCacheResolver struct {
+	dialer   *net.Dialer
+	resolver *net.Resolver
 
-	if ok && time.Now().Before(entry.expires) {
+	mu       sync.Mutex
+	cache    map[string]dnsCacheEntry
+	inflight map[string]*dnsLookupCall
+}
+
+func newDNSCacheResolver(dialer *net.Dialer) *dnsCacheResolver {
+	return &dnsCacheResolver{
+		dialer:   dialer,
+		resolver: net.DefaultResolver,
+		cache:    make(map[string]dnsCacheEntry),
+		inflight: make(map[string]*dnsLookupCall),
+	}
+}
+
+func (r *dnsCacheResolver) lookup(ctx context.Context, host string) ([]string, error) {
+	r.mu.Lock()
+	if entry, ok := r.cache[host]; ok && time.Now().Before(entry.expires) {
+		r.mu.Unlock()
 		return entry.addrs, nil
 	}
-
-	addrs, err := net.LookupHost(host)
-	if err != nil {
-		return nil, err
+	call, ok := r.inflight[host]
+	if !ok {
+		call = &dnsLookupCall{done: make(chan struct{})}
+		r.inflight[host] = call
+		// The shared lookup must not be cancelled by whichever caller
+		// happened to start it, so it gets its own bounded context.
+		go func() {
+			lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.dialer.Timeout)
+			defer cancel()
+			addrs, err := r.resolver.LookupHost(lctx, host)
+			r.mu.Lock()
+			call.addrs, call.err = addrs, err
+			if err == nil && len(addrs) > 0 {
+				r.cache[host] = dnsCacheEntry{addrs: addrs, expires: time.Now().Add(dnsCacheTTL)}
+			}
+			delete(r.inflight, host)
+			r.mu.Unlock()
+			close(call.done)
+		}()
 	}
-
-	r.mu.Lock()
-	r.cache[host] = dnsCacheEntry{addrs: addrs, expires: time.Now().Add(60 * time.Second)}
 	r.mu.Unlock()
 
-	return addrs, nil
+	select {
+	case <-call.done:
+		return call.addrs, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (r *dnsCacheResolver) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -67,22 +107,31 @@ func (r *dnsCacheResolver) dialContext(ctx context.Context, network, addr string
 	if err != nil {
 		return nil, err
 	}
-
-	addrs, err := r.lookup(host)
-	if err != nil {
-		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
+	if net.ParseIP(host) != nil {
+		return r.dialer.DialContext(ctx, network, addr)
 	}
 
-	// Try cached addresses.
+	addrs, err := r.lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+
+	// Try each cached address in turn; the dialer's timeout bounds every
+	// attempt and ctx bounds the whole call.
+	var firstErr error
 	for _, a := range addrs {
-		conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, net.JoinHostPort(a, port))
+		conn, err := r.dialer.DialContext(ctx, network, net.JoinHostPort(a, port))
 		if err == nil {
 			return conn, nil
 		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
-
-	// Fallback to original address.
-	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
+	return nil, firstErr
 }
 
 // Circuit breaker states.
@@ -114,7 +163,13 @@ func newCircuitBreaker() *circuitBreaker {
 	return cb
 }
 
+// A nil *circuitBreaker is a disabled breaker: it always allows requests and
+// ignores results. The breaker is opt-in (config.CircuitBreaker).
+
 func (cb *circuitBreaker) recordSuccess() {
+	if cb == nil {
+		return
+	}
 	switch cb.state.Load() {
 	case cbClosed:
 		// Common case: reset the error streak without locking.
@@ -130,6 +185,9 @@ func (cb *circuitBreaker) recordSuccess() {
 }
 
 func (cb *circuitBreaker) recordError() bool {
+	if cb == nil {
+		return false
+	}
 	n := cb.consecutiveErrs.Add(1)
 	st := cb.state.Load()
 	if st == cbClosed && n >= cb.threshold {
@@ -155,23 +213,40 @@ func (cb *circuitBreaker) recordError() bool {
 }
 
 // shouldAllow returns true if a request should proceed. Lock-free in the common
-// closed state.
+// closed state. After the cooldown exactly one probe request is let through
+// (half-open); everyone else keeps waiting until that probe succeeds (close)
+// or fails (re-open). If the probe never reports back (e.g. it was
+// cancelled), another probe is allowed after a further cooldown.
 func (cb *circuitBreaker) shouldAllow() bool {
-	switch cb.state.Load() {
-	case cbClosed, cbHalfOpen:
+	if cb == nil {
 		return true
-	case cbOpen:
-		if time.Now().UnixNano() > cb.openUntilNanos.Load() {
-			// Transition to half-open to allow a single probe.
-			cb.state.CompareAndSwap(cbOpen, cbHalfOpen)
-			return true
-		}
+	}
+	st := cb.state.Load()
+	if st == cbClosed {
+		return true
+	}
+	now := time.Now().UnixNano()
+	if now <= cb.openUntilNanos.Load() {
 		return false
 	}
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	st = cb.state.Load()
+	if st == cbClosed {
+		return true
+	}
+	if now <= cb.openUntilNanos.Load() {
+		return false // another worker just took the probe slot
+	}
+	cb.state.Store(cbHalfOpen)
+	cb.openUntilNanos.Store(now + int64(cb.cooldown))
 	return true
 }
 
 func (cb *circuitBreaker) getState() string {
+	if cb == nil {
+		return "closed"
+	}
 	switch cb.state.Load() {
 	case cbOpen:
 		return "open"
@@ -183,13 +258,24 @@ func (cb *circuitBreaker) getState() string {
 }
 
 type Runner struct {
-	cfg          *config.Config
-	client       *http.Client
-	Metrics      *metrics.Metrics
-	Done         chan struct{}
-	dataCounter  atomic.Int64 // round-robin counter for DataSource
-	cb           *circuitBreaker
-	protocol     plugin.Protocol // non-nil when using a non-HTTP protocol plugin
+	cfg         *config.Config
+	client      *http.Client
+	Metrics     *metrics.Metrics
+	Done        chan struct{}
+	dataCounter atomic.Int64    // round-robin counter for DataSource
+	cb          *circuitBreaker // nil unless cfg.CircuitBreaker
+	protocol    plugin.Protocol // non-nil when using a non-HTTP protocol plugin
+	initErr     error           // configuration error found by New (see InitErr)
+
+	// arrivalCtxs recycles per-arrival worker contexts in the open model, so
+	// each arrival doesn't allocate a fresh RNG (~5 KB) and the 1/N timing
+	// sample keeps working across arrivals.
+	arrivalCtxs sync.Pool
+	arrivalSeq  atomic.Int64
+
+	// regexes caches compiled validation patterns (pattern -> *regexp.Regexp,
+	// nil for an invalid pattern) so they are compiled once, not per request.
+	regexes sync.Map
 }
 
 // maxValidationBody bounds how much of a response body we buffer for
@@ -214,9 +300,9 @@ var UserAgent = "gload/1.0"
 // shard (to spread histogram lock load) and a private RNG (so weighted-step
 // selection doesn't hit the globally-locked math/rand source).
 type workerCtx struct {
-	shard     int
-	rng       *rand.Rand
-	reqSeq    int // for timing sampling
+	shard  int
+	rng    *rand.Rand
+	reqSeq int // for timing sampling
 }
 
 func (r *Runner) newWorkerCtx(shard int) *workerCtx {
@@ -238,15 +324,19 @@ func New(cfg *config.Config) *Runner {
 		MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
 		IdleConnTimeout:     90 * time.Second,
 		DisableKeepAlives:   cfg.DisableKeepAlive,
-		TLSClientConfig:    &tls.Config{InsecureSkipVerify: false},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: false},
 	}
 
-	// Set defaults.
-	if transport.MaxIdleConns == 0 {
-		transport.MaxIdleConns = 100
+	// Set defaults. The idle pool must hold a connection per worker, or
+	// whenever many workers are idle at once (think time, rate limit,
+	// ramp-down) the surplus connections are closed and the next requests pay
+	// for new TCP/TLS handshakes, inflating latency.
+	peak := peakConcurrency(cfg)
+	if transport.MaxIdleConns == 0 || transport.MaxIdleConns < peak {
+		transport.MaxIdleConns = max(100, peak)
 	}
 	if transport.MaxIdleConnsPerHost == 0 {
-		transport.MaxIdleConnsPerHost = cfg.Concurrency
+		transport.MaxIdleConnsPerHost = max(peak, http.DefaultMaxIdleConnsPerHost)
 	}
 
 	// HTTP/2 support: Go enables HTTP/2 automatically for HTTPS when
@@ -273,16 +363,11 @@ func New(cfg *config.Config) *Runner {
 
 	// DNS caching: use a custom dialer that caches DNS lookups. Otherwise use a
 	// plain dialer — either way with a bounded connect timeout.
+	dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 	if cfg.DNSCacheEnabled {
-		resolver := &dnsCacheResolver{
-			cache: make(map[string]dnsCacheEntry),
-		}
-		transport.DialContext = resolver.dialContext
+		transport.DialContext = newDNSCacheResolver(dialer).dialContext
 	} else {
-		transport.DialContext = (&net.Dialer{
-			Timeout:   connectTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
+		transport.DialContext = dialer.DialContext
 	}
 
 	client := &http.Client{
@@ -295,41 +380,84 @@ func New(cfg *config.Config) *Runner {
 		client:  client,
 		Metrics: metrics.New(),
 		Done:    make(chan struct{}),
-		cb:      newCircuitBreaker(),
 	}
-	r.initProtocol()
+	if cfg.CircuitBreaker {
+		r.cb = newCircuitBreaker()
+	}
+	r.arrivalCtxs.New = func() any { return r.newWorkerCtx(int(r.arrivalSeq.Add(1))) }
+	r.initErr = r.initProtocol()
 	return r
 }
 
-// initProtocol sets up a protocol plugin if the config specifies a non-HTTP protocol.
-func (r *Runner) initProtocol() {
+// InitErr reports a configuration problem detected when the runner was built
+// (e.g. an unknown protocol or a plugin that failed to initialise). Run does
+// nothing when it is set.
+func (r *Runner) InitErr() error { return r.initErr }
+
+// peakConcurrency is the most workers the configuration can run at once (open
+// model arrival rates are not worker counts and count as the plain value).
+func peakConcurrency(cfg *config.Config) int {
+	peak := cfg.Concurrency
+	if !cfg.OpenModel {
+		for _, st := range cfg.Stages {
+			peak = max(peak, st.Target)
+		}
+	}
+	return max(peak, 1)
+}
+
+// initProtocol sets up a protocol plugin if the config specifies a non-HTTP
+// protocol. An unknown protocol or a failing plugin is an error: silently
+// falling back to plain HTTP would report results for a different test.
+func (r *Runner) initProtocol() error {
 	if r.cfg.Protocol == "" || r.cfg.Protocol == "http" {
-		return
+		return nil
 	}
 
 	// Instantiate the protocol from the shared plugin registry so the runner and
 	// the /api/plugins listing stay in sync (single source of truth).
 	proto, ok := plugin.Default.NewProtocol(r.cfg.Protocol)
 	if !ok {
-		return // unknown protocol → fall back to HTTP
+		return fmt.Errorf("unknown protocol %q", r.cfg.Protocol)
 	}
 
-	cfg := r.cfg.ProtocolConfig
-	if cfg == nil {
-		cfg = make(map[string]string)
+	// Copy: the caller's map may be shared (e.g. between concurrent runs).
+	pc := make(map[string]string, len(r.cfg.ProtocolConfig)+2)
+	for k, v := range r.cfg.ProtocolConfig {
+		pc[k] = v
 	}
-	// Auto-fill URL from main config if not in protocol config.
-	if _, ok := cfg["url"]; !ok {
-		cfg["url"] = r.cfg.URL
+	// Auto-fill URL / address from the main config if not given.
+	if _, ok := pc["url"]; !ok {
+		pc["url"] = r.cfg.URL
 	}
-	if _, ok := cfg["address"]; !ok {
-		cfg["address"] = r.cfg.URL
+	if _, ok := pc["address"]; !ok {
+		pc["address"] = hostPort(r.cfg.URL)
 	}
 
-	if err := proto.Init(cfg); err != nil {
-		return // fallback to HTTP
+	if err := proto.Init(pc); err != nil {
+		return fmt.Errorf("%s plugin: %w", r.cfg.Protocol, err)
 	}
 	r.protocol = proto
+	return nil
+}
+
+// hostPort turns a URL such as "https://host" or "grpc://host:50051" into a
+// dialable "host:port" (default port from the scheme). Anything that does not
+// parse as a URL with a host is returned unchanged (e.g. "host:9000").
+func hostPort(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.Port() != "" {
+		return u.Host
+	}
+	port := "80"
+	switch u.Scheme {
+	case "https", "wss", "grpcs":
+		port = "443"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // Close cleans up resources held by the runner (e.g. protocol plugin connections).
@@ -484,9 +612,13 @@ func startRateLimiter(ctx context.Context, rps int) (tokens <-chan struct{}, sto
 		return nil, func() {}
 	}
 
-	// Bound the buffer so an absurd RPS can't trigger a huge allocation. The
-	// buffer only smooths bursts; the ticker below still emits at the full rate.
-	bufSize := rps
+	// The buffer absorbs scheduling jitter only: ~10ms worth of tokens. A
+	// larger buffer (it used to be a full second) lets workers burst at up to
+	// twice the configured rate after any stall in the target.
+	bufSize := rps / 100
+	if bufSize < 1 {
+		bufSize = 1
+	}
 	if bufSize > maxRateLimiterBuffer {
 		bufSize = maxRateLimiterBuffer
 	}
@@ -538,7 +670,15 @@ func (r *Runner) startTimelineRecorder(ctx context.Context) {
 }
 
 func (r *Runner) Run(ctx context.Context) {
+	// Freeze the metrics (final duration and RPS) before signalling Done.
+	defer close(r.Done)
+	defer r.Metrics.Stop()
+	if r.initErr != nil {
+		return
+	}
+
 	if len(r.cfg.Stages) > 0 {
+		r.Metrics.MarkLoadStart()
 		// Record the timeline for the whole staged run so the ramp is visible
 		// live and in the report.
 		tlCtx, tlCancel := context.WithCancel(ctx)
@@ -549,7 +689,6 @@ func (r *Runner) Run(ctx context.Context) {
 			r.runStages(ctx) // ramp concurrency (closed model)
 		}
 		tlCancel()
-		close(r.Done)
 		return
 	}
 
@@ -567,14 +706,13 @@ func (r *Runner) Run(ctx context.Context) {
 	r.startTimelineRecorder(ctx)
 
 	r.warmupConnections(ctx)
+	r.Metrics.MarkLoadStart()
 
 	if r.cfg.ArrivalRate > 0 {
 		r.runArrivalRate(ctx)
 	} else {
 		r.runClosedModel(ctx)
 	}
-
-	close(r.Done)
 }
 
 // runClosedModel is the existing behavior — fixed number of workers sending as fast as possible.
@@ -586,6 +724,7 @@ func (r *Runner) runClosedModel(ctx context.Context) {
 	ac := newAdaptiveController(r.cfg.AdaptiveConcurrency, r.cfg.AdaptiveTargetMs, r.cfg.Concurrency)
 
 	if ac.enabled {
+		window := r.Metrics.NewLatencyWindow()
 		go func() {
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
@@ -594,9 +733,13 @@ func (r *Runner) runClosedModel(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					snap := r.Metrics.Snapshot()
-					p95Ms := float64(snap.P95Latency.Microseconds()) / 1000
-					ac.evaluate(p95Ms)
+					// React to the last interval's P95, not the run's
+					// cumulative P95 (which barely moves late in a run).
+					p95, n := window.Percentile(95)
+					if n == 0 {
+						continue
+					}
+					ac.evaluate(float64(p95.Microseconds()) / 1000)
 					r.Metrics.SetConcurrency(ac.getWorkerCount())
 				}
 			}
@@ -625,14 +768,18 @@ func (r *Runner) runClosedModel(ctx context.Context) {
 }
 
 func (r *Runner) adaptiveWorker(ctx context.Context, tokens <-chan struct{}, client *http.Client, id int, ac *adaptiveController) {
-	var lastRequestEnd time.Time
-	var avgInterval time.Duration
-	var requestCount int64
 	wc := r.newWorkerCtx(id)
 
 	iterations := r.cfg.RequestsPerIteration
 	if iterations <= 0 {
 		iterations = 1
+	}
+
+	// With an RPS limit each worker has an intended send interval; a request
+	// slower than that delays the sends behind it (coordinated omission).
+	var expectedInterval time.Duration
+	if r.cfg.RPS > 0 && r.cfg.Concurrency > 0 {
+		expectedInterval = time.Duration(r.cfg.Concurrency) * time.Second / time.Duration(r.cfg.RPS)
 	}
 
 	for {
@@ -642,12 +789,10 @@ func (r *Runner) adaptiveWorker(ctx context.Context, tokens <-chan struct{}, cli
 		default:
 			// Adaptive check: if this worker ID exceeds current count, sleep
 			if ac.enabled && id >= ac.getWorkerCount() {
-				select {
-				case <-ctx.Done():
+				if !sleepCtx(ctx, 500*time.Millisecond) {
 					return
-				case <-time.After(500 * time.Millisecond):
-					continue
 				}
+				continue
 			}
 
 			if tokens != nil {
@@ -658,43 +803,40 @@ func (r *Runner) adaptiveWorker(ctx context.Context, tokens <-chan struct{}, cli
 				}
 			}
 
-			now := time.Now()
-
-			// CO correction
-			if requestCount > 10 && avgInterval > 0 && !lastRequestEnd.IsZero() {
-				gap := now.Sub(lastRequestEnd)
-				if gap > avgInterval*3 {
-					missedCount := int((gap - avgInterval) / avgInterval)
-					if missedCount > 0 && missedCount < 1000 {
-						for i := 0; i < missedCount; i++ {
-							r.Metrics.RecordCorrectedAt(wc.shard, gap)
-						}
-					}
-				}
-			}
-
+			iterStart := time.Now()
 			for j := 0; j < iterations; j++ {
 				if ctx.Err() != nil {
 					return
 				}
 				r.sendRequestWithClient(ctx, client, wc)
 			}
+			r.correctCoordinatedOmission(wc, time.Since(iterStart), expectedInterval)
 
 			// Think time
 			r.applyThinkTime(ctx)
-
-			requestEnd := time.Now()
-			requestCount++
-			if !lastRequestEnd.IsZero() {
-				interval := requestEnd.Sub(lastRequestEnd)
-				if avgInterval == 0 {
-					avgInterval = interval
-				} else {
-					avgInterval = (avgInterval*9 + interval) / 10
-				}
-			}
-			lastRequestEnd = requestEnd
 		}
+	}
+}
+
+// maxCorrectedPerRequest bounds the synthetic samples one slow request adds.
+const maxCorrectedPerRequest = 1000
+
+// correctCoordinatedOmission compensates for requests that were never sent
+// because a slow response held the worker (the HdrHistogram
+// "recordValueWithExpectedInterval" method): a response that took 5x the
+// intended interval stands for 4 delayed sends, which would have seen
+// latencies of latency-interval, latency-2*interval, … Only applies when an
+// intended rate exists (an RPS limit); without one there is no schedule to
+// fall behind. ctx cancellation never reaches here with a partial latency
+// worth correcting, since cancelled requests are not recorded.
+func (r *Runner) correctCoordinatedOmission(wc *workerCtx, latency, interval time.Duration) {
+	if interval <= 0 || latency < 2*interval {
+		return
+	}
+	n := 0
+	for missing := latency - interval; missing >= interval && n < maxCorrectedPerRequest; missing -= interval {
+		r.Metrics.RecordCorrectedAt(wc.shard, missing)
+		n++
 	}
 }
 
@@ -730,7 +872,7 @@ func (r *Runner) runArrivalRate(ctx context.Context) {
 				// Slot acquired.
 			default:
 				// Overloaded: target can't keep up with the arrival rate.
-				r.Metrics.Record(0, 0, true)
+				r.Metrics.RecordDropped()
 				continue
 			}
 			wg.Add(1)
@@ -743,7 +885,9 @@ func (r *Runner) runArrivalRate(ctx context.Context) {
 					jar, _ := cookiejar.New(nil)
 					client = &http.Client{Timeout: r.cfg.Timeout, Transport: r.client.Transport, Jar: jar}
 				}
-				wc := r.newWorkerCtx(shard)
+				wc := r.arrivalCtxs.Get().(*workerCtx)
+				wc.shard = shard
+				defer r.arrivalCtxs.Put(wc)
 				// Single request (or scenario)
 				r.sendRequestWithClient(ctx, client, wc)
 				// Optional think time before VU "exits"
@@ -817,7 +961,7 @@ func (r *Runner) runArrivalStages(ctx context.Context) {
 		select {
 		case sem <- struct{}{}:
 		default:
-			r.Metrics.Record(0, 0, true) // over capacity → dropped arrival (overload)
+			r.Metrics.RecordDropped() // over capacity → dropped arrival (overload)
 			return
 		}
 		wg.Add(1)
@@ -830,7 +974,10 @@ func (r *Runner) runArrivalStages(ctx context.Context) {
 				jar, _ := cookiejar.New(nil)
 				client = &http.Client{Timeout: r.cfg.Timeout, Transport: r.client.Transport, Jar: jar}
 			}
-			r.sendRequestWithClient(ctx, client, r.newWorkerCtx(shard))
+			wc := r.arrivalCtxs.Get().(*workerCtx)
+			wc.shard = shard
+			r.sendRequestWithClient(ctx, client, wc)
+			r.arrivalCtxs.Put(wc)
 		}(shard)
 	}
 
@@ -1260,9 +1407,10 @@ func (r *Runner) executeSingleRequest(ctx context.Context, client *http.Client, 
 	var respBody []byte
 	if len(validations) > 0 {
 		respBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxValidationBody))
-	} else {
-		io.Copy(io.Discard, resp.Body)
 	}
+	// Drain whatever is left (all of it without validations, anything past
+	// the cap with them) so the keep-alive connection can be reused.
+	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
 	// Record timing breakdown (only for sampled requests that carried tracing).
@@ -1333,16 +1481,27 @@ func (r *Runner) validateResponse(resp *http.Response, body []byte, validations 
 				return false
 			}
 		case "regex":
-			re, err := regexp.Compile(v.Value)
-			if err != nil {
-				return false
-			}
-			if !re.Match(body) {
+			re := r.compiledRegex(v.Value)
+			if re == nil || !re.Match(body) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// compiledRegex returns the compiled pattern (nil if invalid), compiling each
+// distinct pattern only once per run.
+func (r *Runner) compiledRegex(pattern string) *regexp.Regexp {
+	if v, ok := r.regexes.Load(pattern); ok {
+		return v.(*regexp.Regexp)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		re = nil
+	}
+	r.regexes.Store(pattern, re)
+	return re
 }
 
 func (r *Runner) sendScenarioWithClient(ctx context.Context, client *http.Client, wc *workerCtx) {
@@ -1418,6 +1577,7 @@ func (r *Runner) sendScenarioWithClient(ctx context.Context, client *http.Client
 
 		// Read response body for extraction and validation (bounded).
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxValidationBody))
+		_, _ = io.Copy(io.Discard, resp.Body) // keep the connection reusable
 		resp.Body.Close()
 
 		lastStatusCode = resp.StatusCode
