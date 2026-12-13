@@ -175,8 +175,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   experimental built-in dashboard) and linked gload.dev under the README badges.
 - Replaced the README hero screenshot with an animated terminal demo of the
   gload CLI (`docs/terminal.webp`).
-- README: new Security section (bind, tokens, TLS, environment variables),
-  updated Docker, compose and distributed-testing instructions.
+- README rewritten: a question-driven overview, a 3-step quick start
+  (binary, `go install`, Docker), task-focused guides, a Security section,
+  and the long reference tables (API, service fields, placeholders, metrics)
+  in collapsible sections. API examples now send scenario, assertion and
+  protocol fields as JSON strings, as the API expects.
 
 ## [1.1.0] - 2026-07-12
 
