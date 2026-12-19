@@ -3,7 +3,7 @@ module github.com/mertgundoganx/gload/v2
 go 1.27
 
 require (
-	charm.land/bubbletea/v2 v2.3.0
+	charm.land/bubbletea/v2 v2.4.1
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/coder/websocket v1.8.16
 	modernc.org/sqlite v1.64.0
